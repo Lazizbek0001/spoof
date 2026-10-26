@@ -114,6 +114,8 @@ class Detection:
             return None
 
         conf = out[:, 2]
+        if np.count_nonzero(conf >= self.detector_confidence) != 1:
+            return None
         best = int(np.argmax(conf))
         if float(conf[best]) < self.detector_confidence:
             return None
@@ -147,8 +149,7 @@ class AntiSpoofPredict(Detection):
     ) -> None:
         super().__init__()
 
-        if num_threads and num_threads > 0:
-            torch.set_num_threads(num_threads)
+        torch.set_num_threads(num_threads or max(1, int(os.getenv("TORCH_NUM_THREADS", "2"))))
 
         use_cuda = (not force_cpu) and torch.cuda.is_available()
         self.device = torch.device(f"cuda:{device_id}" if use_cuda else "cpu")
@@ -209,7 +210,7 @@ class AntiSpoofPredict(Detection):
                 conv6_kernel=get_kernel(h_input, w_input)
             )
 
-            state_dict = torch.load(model_path, map_location="cpu")
+            state_dict = torch.load(model_path, map_location="cpu", weights_only=True)
             if next(iter(state_dict)).startswith("module."):
                 state_dict = OrderedDict((k[7:], v) for k, v in state_dict.items())
             model.load_state_dict(state_dict, strict=True)

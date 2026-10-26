@@ -1,16 +1,16 @@
 from __future__ import annotations
 
 import asyncio
-from random import SystemRandom
 
 import numpy as np
 from fastapi import WebSocket
 
+from src.challenge import ChallengeSequence, ReplayGuard
 from src.config import settings
+from src.concurrency import gather_checks
+from src.frame_security import frame_fingerprint
 from src.helpers import antispoof, decode_frame, receive_message, run_in_pool
 from src.liveness import LivenessSession
-
-ACTIONS = ("turn_left", "turn_right", "close_left_eye", "close_right_eye", "smile")
 
 STAGE_ANTISPOOF = "antispoof"   # liveness + identity, from the same frames
 STAGE_ACTION = "action"         # one random challenge
@@ -38,6 +38,8 @@ class Session:
         self.deadline = self.started + settings.max_connection_seconds
         self.session_id: str | None = None
         self.references: np.ndarray | None = None   # (N, 512), normalised
+        self.last_frame_at = float('-inf')
+        self.replay_guard = ReplayGuard()
         self.reset()
 
     def reset(self) -> None:
@@ -52,8 +54,15 @@ class Session:
         self.face_matches = 0
         self.identity_verified = False
         self.last_distance: float | None = None
-        self.action = SystemRandom().choice(ACTIONS)
+        self.challenge = ChallengeSequence(
+            steps=settings.challenge_steps,
+            neutral_frames=settings.neutral_frames_required,
+            action_frames=settings.action_matches_required,
+            min_action_seconds=settings.min_action_seconds,
+        )
+        self.action = self.challenge.action
         self.action_matches = 0
+        self.spoof_streak = 0
         self.results: dict[str, dict] = {}
 
     @property
@@ -109,6 +118,8 @@ class Session:
             return f"embedding_must_have_{recognizer.DIM}_values"
 
         self.references = np.stack(rows)
+        # New reference: invalidate evidence for the previous identity.
+        self.reset()
         return None
 
     # -- model calls ----------------------------------------------------
@@ -161,11 +172,30 @@ class Session:
                     self.session_id = sid
                     self.reset()
 
+                now = self.loop.time()
+                if now - self.last_frame_at < 1.0 / settings.max_frame_fps:
+                    await self.send(type="throttled", retry_after_ms=round(
+                        1000 * (1.0 / settings.max_frame_fps - now + self.last_frame_at)))
+                    continue
+                self.last_frame_at = now
                 frame = await run_in_pool(
                     self.state.cpu_pool, decode_frame, message.get("frame"), timeout=self.remaining
                 )
                 if frame is None:
                     await self.send(type="error", message="cannot_decode_frame")
+                    continue
+
+                fingerprint = await run_in_pool(
+                    self.state.cpu_pool, frame_fingerprint, frame, timeout=self.remaining
+                )
+                duplicate, replayed = self.replay_guard.observe(fingerprint)
+                if replayed:
+                    await self.fail("antispoof", "repeated_frames_detected")
+                    return
+                if duplicate:
+                    self.face_matches = 0
+                    self.challenge.interrupt()
+                    await self.send(type="frame_rejected", reason="duplicate_frame")
                     continue
 
                 self.frame_index += 1
@@ -185,7 +215,7 @@ class Session:
     async def stage_antispoof(self, frame) -> bool:
         need_identity = not self.identity_verified
         try:
-            live, identity = await asyncio.gather(
+            live, identity = await gather_checks(
                 self.check_liveness(frame),
                 self.check_identity(frame) if need_identity else asyncio.sleep(0),
             )
@@ -231,43 +261,102 @@ class Session:
                 await self.fail("face_recognition", "face_not_matched", matches=self.face_matches)
                 return True
             self.stage = STAGE_ACTION
+            # Only challenge frames may supply challenge liveness evidence.
+            self.liveness = LivenessSession(
+                window_size=settings.window_size,
+                min_real_frames=settings.min_real_frames,
+                min_avg_score=settings.min_avg_score,
+                required_real_ratio=settings.required_real_ratio,
+            )
             await self.send(type="liveness_passed", ok=True, next_stage=STAGE_ACTION, action=self.action)
 
         return False
 
-    # -- stage 2: one challenge ------------------------------------------
+    # -- challenge: anti-spoof and actions on the SAME frames -------------
 
     async def stage_action(self, frame) -> bool:
         try:
-            result = await run_in_pool(
-                self.state.cpu_pool, self.state.face_analyzer.check_action,
-                frame, self.action, timeout=self.remaining,
+            live, result = await gather_checks(
+                self.check_liveness(frame),
+                run_in_pool(
+                    self.state.cpu_pool, self.state.face_analyzer.check_action,
+                    frame, self.action, timeout=self.remaining,
+                ),
             )
+            decision = self.liveness.add(
+                is_real=live["is_real"], score=live["score"],
+                reason=live["reason"], frame_index=self.frame_index,
+            )
+            if decision.get("reason") == "screen_replay_detected":
+                await self.fail("antispoof", "screen_replay_detected", decision=decision)
+                return True
+
+            analysis = result.get("analysis") or {}
+            trusted = bool(live["is_real"] and live["score"] >= settings.min_avg_score)
+            model_fake = not live["is_real"] and live["reason"].startswith("label=")
+            self.spoof_streak = self.spoof_streak + 1 if model_fake else 0
+            if self.spoof_streak >= settings.max_consecutive_spoof_frames:
+                await self.fail("antispoof", "spoof_detected")
+                return True
+
+            neutral = bool(
+                analysis.get("face_found") and analysis.get("head_direction") == "center"
+                and not analysis.get("left_eye_closed")
+                and not analysis.get("right_eye_closed")
+                and not analysis.get("smiling")
+            )
+            progress = self.challenge.observe(
+                detected=bool(result["ok"]), face_found=bool(analysis.get("face_found")),
+                neutral=neutral, trusted=trusted, now=self.loop.time(),
+            )
+            self.action_matches = progress.matches
+            if trusted and (progress.step_complete or
+                            self.frame_index % settings.identity_check_interval == 0):
+                identity = await self.check_identity(frame)
+                if not (identity and identity["verified"]):
+                    self.identity_verified = False
+                    await self.fail("face_recognition", "identity_mismatch")
+                    return True
+
+            completed = progress.step_complete and (
+                not progress.sequence_complete or bool(decision.get("ok"))
+            )
+            await self.send(
+                type="action_result", action=self.action, detected=bool(result["ok"]),
+                reason=("liveness_pending" if progress.step_complete and not completed
+                        else result.get("reason")),
+                match_count=self.action_matches,
+                required_matches=settings.action_matches_required,
+                action_completed=completed, analysis=analysis,
+                neutral_ready=progress.neutral_ready,
+                step=len(self.challenge.completed) + 1,
+                total_steps=settings.challenge_steps,
+                is_real=live["is_real"], score=live["score"],
+                liveness_reason=live["reason"], decision=decision,
+            )
+            if not completed:
+                return False
+
+            self.passed(
+                f"challenge_{len(self.challenge.completed) + 1}", "action_detected",
+                action=self.action, matches=self.action_matches,
+            )
+            self.challenge.advance()
+            if not progress.sequence_complete:
+                self.action = self.challenge.action
+                self.action_matches = 0
+                await self.send(
+                    type="challenge_next", stage=STAGE_ACTION, action=self.action,
+                    step=len(self.challenge.completed) + 1,
+                    total_steps=settings.challenge_steps, instruction="return_to_neutral",
+                )
+                return False
+
+            self.passed("antispoof", "challenge_liveness_passed", decision=decision)
+            await self.final(True, "verification_complete")
+            return True
         except asyncio.TimeoutError:
             raise
-        except Exception as exc:
-            await self.fail(self.action, "face_action_error", error=str(exc))
+        except Exception:
+            await self.fail("antispoof", "challenge_analysis_error")
             return True
-
-        self.action_matches = self.action_matches + 1 if result["ok"] else 0
-        completed = self.action_matches >= settings.action_matches_required
-        reason = result.get("reason")
-
-        # The person doing the action must still be the recognised one.
-        if completed:
-            identity = await self.check_identity(frame)
-            if not (identity and identity["verified"]):
-                completed, reason, self.action_matches = False, "identity_mismatch", 0
-
-        await self.send(
-            type="action_result", action=self.action, detected=bool(result["ok"]),
-            reason=reason, match_count=self.action_matches,
-            required_matches=settings.action_matches_required,
-            action_completed=completed, analysis=result.get("analysis"),
-        )
-        if not completed:
-            return False
-
-        self.passed(self.action, "action_detected", matches=self.action_matches)
-        await self.final(True, "verification_complete")
-        return True

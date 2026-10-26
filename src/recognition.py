@@ -52,8 +52,8 @@ class FaceRecognizer:
             img_path=image_bgr, model_name=self.MODEL, detector_backend=self.DETECTOR,
             enforce_detection=True, align=True,
         )
-        if not faces:
-            raise ValueError("face_not_detected")
+        if len(faces) != 1:
+            raise ValueError("exactly_one_face_required")
 
         def area(face: dict) -> int:
             box = face.get("facial_area") or {}

@@ -21,6 +21,7 @@ from face_util.anti_spoof_infer import (
     prepare_antispoof,
 )
 from src.batching import MicroBatcher
+from src.config import settings
 
 
 # ---------------------------------------------------------------- warmup
@@ -28,7 +29,7 @@ from src.batching import MicroBatcher
 def warmup_antispoof() -> None:
     """GPU thread: load models and run a few batch sizes so kernels are ready."""
     predictor = get_antispoof_model()
-    for batch in (1, 8, 32):
+    for batch in sorted({1, min(8, settings.max_batch)}):
         predictor.predict_batch(
             [np.zeros((batch, m.h_input, m.w_input, 3), np.uint8) for m in predictor.models]
         )
@@ -48,21 +49,26 @@ def decode_frame(payload) -> np.ndarray | None:
     Applies the EXIF orientation tag, which phones use instead of rotating pixels.
     """
     if isinstance(payload, str):
+        if len(payload) > settings.max_frame_bytes * 4 // 3 + 1024:
+            return None
         data = payload.strip()
         if data.startswith("data:") and "," in data:
             data = data.split(",", 1)[1]
         try:
-            payload = base64.b64decode(data)
+            payload = base64.b64decode(data, validate=True)
         except (ValueError, binascii.Error):
             return None
-    if not isinstance(payload, (bytes, bytearray)) or not payload:
+    if not isinstance(payload, (bytes, bytearray)) or not 0 < len(payload) <= settings.max_frame_bytes:
         return None
-
     try:
-        pil = ImageOps.exif_transpose(Image.open(io.BytesIO(payload)))
-        return cv2.cvtColor(np.asarray(pil.convert("RGB")), cv2.COLOR_RGB2BGR)
+        with Image.open(io.BytesIO(payload)) as source:
+            if source.width * source.height > settings.max_frame_pixels:
+                return None
+            pil = ImageOps.exif_transpose(source).convert("RGB")
+            pil.thumbnail((settings.max_frame_side, settings.max_frame_side))
+            return cv2.cvtColor(np.asarray(pil), cv2.COLOR_RGB2BGR)
     except Exception:
-        return cv2.imdecode(np.frombuffer(payload, np.uint8), cv2.IMREAD_COLOR)
+        return None
 
 
 # ---------------------------------------------------------------- executors
@@ -107,7 +113,11 @@ async def receive_message(websocket: WebSocket, timeout: float) -> dict:
     if raw["type"] == "websocket.disconnect":
         raise WebSocketDisconnect(raw.get("code", 1000))
     if raw.get("bytes") is not None:
+        if len(raw["bytes"]) > settings.max_frame_bytes:
+            return {"type": "frame_too_large"}
         return {"type": "frame", "frame": raw["bytes"]}
+    if len(raw.get("text") or "") > settings.max_frame_bytes * 4 // 3 + 4096:
+        return {"type": "frame_too_large"}
     try:
         message = json.loads(raw.get("text") or "")
     except ValueError:

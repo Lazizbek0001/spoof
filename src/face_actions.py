@@ -81,7 +81,7 @@ class FaceActionAnalyzer:
                 model_asset_path=self._model_path,
             ),
             running_mode=mp.tasks.vision.RunningMode.IMAGE,
-            num_faces=1,
+            num_faces=2,
             min_face_detection_confidence=0.5,
             min_face_presence_confidence=0.5,
             min_tracking_confidence=0.5,
@@ -176,7 +176,7 @@ class FaceActionAnalyzer:
         image = self._to_mediapipe_image(frame_bgr)
         result = self._get_landmarker().detect(image)
 
-        if not result.face_landmarks:
+        if len(result.face_landmarks) != 1:
             return FaceActionResult(face_found=False)
 
         scores = self._blendshape_scores(result)
@@ -281,8 +281,8 @@ class FaceActionAnalyzer:
             "turn_left": result.head_direction == "left",
             "turn_right": result.head_direction == "right",
             "look_center": result.head_direction == "center",
-            "close_left_eye": result.left_eye_closed,
-            "close_right_eye": result.right_eye_closed,
+            "close_left_eye": result.left_eye_closed and not result.right_eye_closed,
+            "close_right_eye": result.right_eye_closed and not result.left_eye_closed,
             "close_both_eyes": result.both_eyes_closed,
             "smile": result.smiling,
         }

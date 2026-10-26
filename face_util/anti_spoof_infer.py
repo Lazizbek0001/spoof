@@ -351,7 +351,7 @@ def finalize_antispoof(
 ) -> Result:
     total = float(np.sum(prediction))
 
-    if total <= 0.0:
+    if prediction.shape != (3,) or not np.all(np.isfinite(prediction)) or total <= 0.0:
         return False, 0.0, "no_valid_model_prediction"
 
     label = int(np.argmax(prediction))

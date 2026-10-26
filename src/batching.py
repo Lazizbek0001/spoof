@@ -33,6 +33,7 @@ class MicroBatcher:
         self._max_wait = max(0.0, float(max_wait))
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=max_queue)
         self._task: Optional[asyncio.Task] = None
+        self._pending: set[asyncio.Future] = set()
 
         # Stats for /health
         self.batches = 0
@@ -52,6 +53,9 @@ class MicroBatcher:
                 pass
             self._task = None
 
+        for future in tuple(self._pending):
+            future.cancel()
+
         while not self._queue.empty():
             _, future = self._queue.get_nowait()
             if not future.done():
@@ -59,9 +63,17 @@ class MicroBatcher:
 
     async def submit(self, item: Any) -> Any:
         """Awaitable result for one item. Blocks (backpressure) if the queue is full."""
+        if self._task is None or self._task.done():
+            raise RuntimeError("MicroBatcher is not running")
         future = asyncio.get_running_loop().create_future()
-        await self._queue.put((item, future))
-        return await future
+        self._pending.add(future)
+        future.add_done_callback(self._pending.discard)
+        try:
+            await self._queue.put((item, future))
+            return await future
+        finally:
+            if not future.done():
+                future.cancel()
 
     def stats(self) -> dict:
         return {
@@ -125,7 +137,9 @@ class MicroBatcher:
             except Exception as exc:
                 for _, fut in batch:
                     if not fut.done():
-                        fut.set_exception(exc)
+                        fut.set_exception(RuntimeError(
+                            f"Batch inference failed ({type(exc).__name__}): {exc}"
+                        ))
                 continue
 
             self.batches += 1
