@@ -28,7 +28,7 @@ class Settings:
     max_sessions: int = _int("MAX_SESSIONS", 200)
 
     # Thread pools. CPU: decode, face bbox, crops, MediaPipe.
-    # Recog: DeepFace / TensorFlow (more than 2 only adds contention).
+    # Recognition: one shared InsightFace model; avoid excess queued work.
     cpu_workers: int = _int("CPU_WORKERS", min(4, max(2, (os.cpu_count() or 4) - 1)))
     recog_workers: int = _int("RECOG_WORKERS", 2)
 

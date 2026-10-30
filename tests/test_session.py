@@ -60,6 +60,13 @@ class Socket:
 
 
 class SessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wrong_reference_model_is_rejected(self):
+        self.ws.app.state.recognizer = SimpleNamespace(MODEL="buffalo_l")
+        error = self.session.set_reference({
+            "model_name": "Facenet512", "embedding": [0.1] * 512,
+        })
+        self.assertEqual(error, "reference_model_mismatch")
+
     async def asyncSetUp(self):
         self.ws = Socket()
         self.session = Session(self.ws)

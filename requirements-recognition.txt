@@ -1,0 +1,4 @@
+# Install in the spoof environment for buffalo_l recognition.
+# CPU runtime. For CUDA, use onnxruntime-gpu instead of onnxruntime.
+insightface>=0.7.3,<3
+onnxruntime>=1.17,<2

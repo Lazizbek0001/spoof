@@ -101,6 +101,9 @@ class Session:
 
     def set_reference(self, message: dict) -> str | None:
         """Returns an error code, or None on success."""
+        model = message.get("model_name", message.get("model"))
+        if model is not None and model != self.state.recognizer.MODEL:
+            return "reference_model_mismatch"
         vectors = message.get("embeddings")
         if vectors is None and message.get("embedding") is not None:
             vectors = [message["embedding"]]

@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Face API · Encoding test</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, sans-serif; color: #17233c; background: #f2f5fa; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 40px 20px; }
+    main { max-width: 850px; margin: auto; }
+    .eyebrow { color: #365fba; font-size: 12px; font-weight: 750; letter-spacing: .12em; text-transform: uppercase; }
+    h1 { margin: 8px 0; font-size: clamp(26px, 5vw, 36px); letter-spacing: -.04em; }
+    p { color: #58667c; line-height: 1.6; }
+    section { background: #fff; border: 1px solid #dfe5ef; border-radius: 16px; padding: 24px; margin-top: 22px; }
+    form { display: grid; gap: 16px; }
+    label { display: grid; gap: 7px; font-size: 14px; font-weight: 600; }
+    input { width: 100%; padding: 12px; border: 1px solid #cbd4e2; border-radius: 8px; font: inherit; color: inherit; background: #fff; }
+    input:focus { outline: 3px solid #dbe7ff; border-color: #365fba; }
+    .columns { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .actions { display: flex; gap: 10px; flex-wrap: wrap; }
+    button { border: 1px solid #cbd4e2; border-radius: 8px; padding: 11px 16px; background: #fff; color: #17233c; font: inherit; cursor: pointer; }
+    button.primary { background: #2858b9; border-color: #2858b9; color: #fff; font-weight: 650; }
+    button:disabled { opacity: .45; cursor: default; }
+    #status { margin: 18px 0 0; min-height: 24px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    #status[data-state="error"] { color: #ad2635; }
+    #status[data-state="success"] { color: #176a4e; }
+    #compatibility { padding: 12px; border-radius: 8px; background: #fff4d8; color: #75520a; }
+    .summary { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 0 0 20px; }
+    .summary div { min-width: 0; padding: 12px; background: #f5f7fb; border-radius: 8px; }
+    dt { color: #58667c; font-size: 12px; margin-bottom: 5px; }
+    dd { margin: 0; font-weight: 650; overflow-wrap: anywhere; }
+    pre { max-height: 420px; overflow: auto; padding: 16px; border-radius: 10px; background: #111c31; color: #d9e8ff; font-size: 13px; line-height: 1.5; }
+    h2 { font-size: 18px; margin: 0 0 18px; }
+    .note { font-size: 13px; }
+    [hidden] { display: none !important; }
+    @media (max-width: 600px) { body { padding: 24px 12px; } section { padding: 18px; } .columns { grid-template-columns: 1fr; } .summary { grid-template-columns: 1fr 1fr; } }
+  </style>
+</head>
+<body>
+<main>
+  <div class="eyebrow">Face API · Test client</div>
+  <h1>Get your face encoding</h1>
+  <p>Sign in with your Face account to retrieve its saved embedding.</p>
+
+  <section>
+    <form id="login-form">
+      <label>API URL<input id="api-url" type="url" required spellcheck="false"></label>
+      <div class="columns">
+        <label>Login<input id="username" autocomplete="username" required></label>
+        <label>Password<input id="password" type="password" autocomplete="current-password" required></label>
+      </div>
+      <div class="actions">
+        <button class="primary" id="submit" type="submit">Login &amp; get encoding</button>
+        <button id="clear" type="button">Clear</button>
+      </div>
+    </form>
+    <p id="status" role="status" aria-live="polite">Ready.</p>
+    <p class="note">Uses <code>POST /api/auth/login</code> (form data), then <code>GET /api/me/face-encoding</code> with a bearer token. This page keeps the token only during the request.</p>
+  </section>
+
+  <section id="result" hidden>
+    <h2>Saved face encoding</h2>
+    <dl class="summary">
+      <div><dt>Profile ID</dt><dd id="profile-id"></dd></div>
+      <div><dt>Face ID</dt><dd id="face-id"></dd></div>
+      <div><dt>Model</dt><dd id="model"></dd></div>
+      <div><dt>Dimensions</dt><dd id="dimensions"></dd></div>
+    </dl>
+    <p id="compatibility" hidden></p>
+    <div class="actions">
+      <button id="download" type="button">Download JSON</button>
+      <button id="copy" type="button">Copy JSON</button>
+    </div>
+    <pre id="json" tabindex="0" aria-label="Encoding response"></pre>
+  </section>
+  <p class="note">For local testing, run <code>python scripts/serve_face_encoding.py</code> and open <code>http://127.0.0.1:8080</code>. The local server forwards requests to Face API, avoiding the current browser CORS restriction.</p>
+</main>
+
+<script>
+"use strict";
+
+// EDIT YOUR VARIABLES HERE. Leave credentials blank to enter them in the form.
+const BASE_URL = "https://api-face.wcoin.uz";
+const USERNAME = "";
+const PASSWORD = "";
+const OUTPUT_FILE = "face_encoding.json";
+const REQUEST_TIMEOUT_MS = 20000;
+const EXPECTED_MODEL = "buffalo_l";
+const EXPECTED_DIMENSIONS = 512;
+const USE_LOCAL_PROXY = true; // Used when served by serve_face_encoding.py.
+
+const $ = (id) => document.getElementById(id);
+let encoding = null;
+let activeRequest = null;
+let requestVersion = 0;
+
+$("api-url").value = BASE_URL;
+$("username").value = USERNAME;
+$("password").value = PASSWORD;
+const usingLocalProxy = USE_LOCAL_PROXY && location.protocol === "http:" &&
+  ["localhost", "127.0.0.1"].includes(location.hostname);
+if (usingLocalProxy) $("api-url").readOnly = true;
+
+function setStatus(message, state = "idle") {
+  $("status").textContent = message;
+  $("status").dataset.state = state;
+}
+
+function validateBaseURL(value) {
+  const url = new URL(value);
+  if (url.protocol !== "https:") throw new Error("Use an HTTPS API URL.");
+  if (url.username || url.password || url.search || url.hash) {
+    throw new Error("API URL must not contain credentials, a query, or a fragment.");
+  }
+  return url.href.replace(/\/+$/, "");
+}
+
+async function requestJSON(url, options, controller) {
+  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, {
+      ...options,
+      credentials: "omit",
+      cache: "no-store",
+      redirect: "error",
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      const descriptions = {
+        401: "Invalid login/password or expired token.",
+        403: "This account does not have access.",
+        404: "Endpoint or face encoding not found.",
+        429: "Too many requests. Try again later.",
+      };
+      throw new Error(`HTTP ${response.status}: ${descriptions[response.status] || "API request failed."}`);
+    }
+    let data;
+    try { data = await response.json(); }
+    catch (error) {
+      if (error.name === "AbortError") throw error;
+      throw new Error("API returned an invalid JSON response.");
+    }
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new Error("API response must be a JSON object.");
+    }
+    return data;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function validateEncoding(data) {
+  const required = ["face_id", "profile_id", "model_name", "embedding"];
+  if (!required.every((key) => Object.prototype.hasOwnProperty.call(data, key))) {
+    throw new Error("Face encoding response is missing required fields.");
+  }
+  if (!Number.isInteger(data.face_id) || !Number.isInteger(data.profile_id)) {
+    throw new Error("Face encoding response has invalid IDs.");
+  }
+  if (typeof data.model_name !== "string" || !data.model_name.trim()) {
+    throw new Error("Face encoding response has no model_name.");
+  }
+  if (!Array.isArray(data.embedding) || data.embedding.length === 0 ||
+      !data.embedding.every((value) => typeof value === "number" && Number.isFinite(value)) ||
+      !data.embedding.some((value) => value !== 0)) {
+    throw new Error("Embedding must be a nonempty vector of finite numbers, not all zeros.");
+  }
+  return Object.fromEntries(required.map((key) => [key, data[key]]));
+}
+
+function showEncoding(data) {
+  $("profile-id").textContent = data.profile_id;
+  $("face-id").textContent = data.face_id;
+  $("model").textContent = data.model_name;
+  $("dimensions").textContent = data.embedding.length;
+  $("json").textContent = JSON.stringify(data, null, 2);
+  const mismatch = data.model_name !== EXPECTED_MODEL || data.embedding.length !== EXPECTED_DIMENSIONS;
+  $("compatibility").hidden = !mismatch;
+  $("compatibility").textContent = mismatch
+    ? `Model mismatch: your spoof service expects ${EXPECTED_MODEL} with ${EXPECTED_DIMENSIONS} dimensions. Vectors from different models cannot be compared.`
+    : "";
+  $("result").hidden = false;
+}
+
+$("login-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (activeRequest) return;
+  const version = ++requestVersion;
+  const controller = new AbortController();
+  activeRequest = controller;
+  encoding = null;
+  $("result").hidden = true;
+  $("json").textContent = "";
+  $("submit").disabled = true;
+  try {
+    const baseURL = usingLocalProxy ? location.origin : validateBaseURL($("api-url").value.trim());
+    const username = $("username").value.trim();
+    const password = $("password").value;
+    if (!username || !password) throw new Error("Enter your login and password.");
+
+    setStatus("Logging in…");
+    const login = await requestJSON(`${baseURL}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "password", username, password }),
+    }, controller);
+    if (typeof login.access_token !== "string" || !login.access_token.trim()) {
+      throw new Error("Login response has no access_token.");
+    }
+    if (typeof (login.token_type ?? "bearer") !== "string" ||
+        (login.token_type ?? "bearer").toLowerCase() !== "bearer") {
+      throw new Error("Login returned an unsupported token_type.");
+    }
+
+    setStatus("Logged in. Fetching face encoding…");
+    const data = await requestJSON(`${baseURL}/api/me/face-encoding`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${login.access_token}` },
+    }, controller);
+    if (version !== requestVersion) return;
+    encoding = validateEncoding(data);
+    showEncoding(encoding);
+    setStatus("Face encoding retrieved successfully.", "success");
+  } catch (error) {
+    if (version !== requestVersion) return;
+    let message = error.message;
+    if (error.name === "AbortError") message = "Request timed out. Try again.";
+    else if (error instanceof TypeError) {
+      message = "Request blocked or API unreachable. Check the API URL, connection, HTTPS certificate, and browser console for CORS errors. The API must allow this page’s origin and Authorization header.";
+    }
+    setStatus(message, "error");
+  } finally {
+    if (version === requestVersion) {
+      activeRequest = null;
+      $("submit").disabled = false;
+    }
+  }
+});
+
+$("download").addEventListener("click", () => {
+  if (!encoding) return;
+  const url = URL.createObjectURL(new Blob([JSON.stringify(encoding, null, 2) + "\n"], { type: "application/json" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = OUTPUT_FILE;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+
+$("copy").addEventListener("click", async () => {
+  if (!encoding) return;
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(encoding, null, 2));
+    setStatus("Encoding JSON copied.", "success");
+  } catch {
+    setStatus("Clipboard unavailable. Select the JSON below or download it instead.", "error");
+  }
+});
+
+$("clear").addEventListener("click", () => {
+  requestVersion++;
+  if (activeRequest) activeRequest.abort();
+  activeRequest = null;
+  encoding = null;
+  $("password").value = "";
+  $("json").textContent = "";
+  $("result").hidden = true;
+  $("submit").disabled = false;
+  setStatus("Cleared.");
+});
+</script>
+</body>
+</html>
