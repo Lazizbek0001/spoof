@@ -41,7 +41,9 @@ class Settings:
     max_frame_bytes: int = _int("MAX_FRAME_BYTES", 2 * 1024 * 1024)
     max_frame_pixels: int = _int("MAX_FRAME_PIXELS", 4_000_000)
     max_frame_side: int = _int("MAX_FRAME_SIDE", 960)
-    challenge_steps: int = _int("CHALLENGE_STEPS", 3)
+    challenge_steps: int = 1  # One random challenge per verification.
+    preparation_seconds: float = 3.0
+    no_face_seconds: float = 5.0
     neutral_frames_required: int = 2
     min_action_seconds: float = 0.2
     identity_check_interval: int = 5

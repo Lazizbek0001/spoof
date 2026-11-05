@@ -1,0 +1,5 @@
+# Install on the PC running the local browser gateway, not on the remote API.
+fastapi
+uvicorn
+httpx
+websockets>=14,<18

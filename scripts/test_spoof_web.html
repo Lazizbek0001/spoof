@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Spoof · Camera test</title>
+  <style>
+    *{box-sizing:border-box}body{margin:0;padding:28px 16px;background:#101724;color:#edf2fa;font:15px system-ui,sans-serif}main{max-width:1180px;margin:auto}h1{margin:0;font-size:30px}p{color:#aebdd2;line-height:1.6}.grid{display:grid;grid-template-columns:1.2fr 1fr;gap:20px}.card{padding:22px;margin-top:20px;border:1px solid #304059;border-radius:14px;background:#192334}form{display:flex;gap:12px;flex-wrap:wrap;align-items:end}label{display:grid;gap:7px;flex:1;min-width:180px;font-size:13px}input{padding:12px;color:#edf2fa;background:#101724;border:1px solid #40516c;border-radius:7px;font:inherit}button{padding:12px 16px;border:0;border-radius:7px;background:#548eff;color:#09182e;font-weight:700;cursor:pointer}button.secondary{background:#30415c;color:#edf2fa}button:disabled{opacity:.45;cursor:default}.camera{position:relative;background:#080d16;border-radius:10px;overflow:hidden;aspect-ratio:4/3}video{width:100%;height:100%;object-fit:contain;transform:scaleX(-1)}.overlay{position:absolute;bottom:0;left:0;right:0;padding:18px;background:linear-gradient(transparent,rgba(0,0,0,.92));pointer-events:none}.overlay strong{display:block;font-size:20px;margin-top:18px}.overlay small{display:block;color:#d0def4;margin-top:8px}.metrics{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:16px 0}.metric{padding:12px;background:#101724;border-radius:8px;min-width:0}.metric small{display:block;color:#9db0cb;margin-bottom:6px}.metric b{font-size:19px;overflow-wrap:anywhere}.good{color:#72ddb4}.bad{color:#ff9595}.muted{color:#aebdd2}pre{background:#0c1421;padding:14px;border-radius:8px;max-height:330px;overflow:auto;color:#cce0ff;font:12px/1.55 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}#status{white-space:pre-wrap}#diagnosis{padding:14px;background:#392d18;border-radius:8px;color:#ffdc96}.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.note{font-size:12px}.pill{font-size:12px;color:#b7ccef}details summary{cursor:pointer}h2{font-size:18px;margin:0 0 14px}[hidden]{display:none!important}@media(max-width:800px){.grid{grid-template-columns:1fr}body{padding:20px 12px}.card{padding:16px}}
+  </style>
+</head>
+<body>
+<main>
+  <span class="pill">FACE API + REMOTE SPOOF SERVICE</span>
+  <h1>Live verification test</h1>
+  <p>Log in, allow your camera, then follow the server’s prompts. This page shows actual server decisions.</p>
+  <section class="card">
+    <form id="form">
+      <label>Login<input id="username" autocomplete="username" required></label>
+      <label>Password<input id="password" type="password" autocomplete="current-password" required></label>
+      <button id="start" type="submit">Start camera test</button>
+      <button id="stop" class="secondary" type="button" disabled>Stop</button>
+    </form>
+    <p id="status" role="status" aria-live="polite">Loading local gateway configuration…</p>
+    <span id="upstream" class="note muted"></span>
+  </section>
+  <div class="grid">
+    <section class="card">
+      <div class="camera">
+        <video id="video" autoplay playsinline muted></video>
+        <div class="overlay"><strong id="prompt">Ready to start</strong><small id="instruction">Camera opens only when you click Start.</small></div>
+      </div>
+      <p class="note">Preview is mirrored; sent frames are not. Left/right refer to your own left/right.</p>
+      <div class="metrics">
+        <div class="metric"><small>Liveness</small><b id="live">—</b></div>
+        <div class="metric"><small>Live score / window average</small><b id="score">—</b></div>
+        <div class="metric"><small>Identity verified</small><b id="identity">—</b></div>
+        <div class="metric"><small>Consecutive identity matches</small><b id="matches">—</b></div>
+        <div class="metric"><small>Cosine distance (lower is closer)</small><b id="distance">—</b></div>
+        <div class="metric"><small>Required distance at most</small><b id="threshold">—</b></div>
+      </div>
+      <p id="profile" class="note muted">No reference loaded.</p>
+      <p id="diagnosis" hidden></p>
+    </section>
+    <section class="card">
+      <h2>Server events</h2>
+      <pre id="events">No events yet.</pre>
+      <h2>Latest message / final result</h2>
+      <pre id="raw">{}</pre>
+      <div class="row"><button id="download" class="secondary" disabled>Download final result</button></div>
+      <details><summary class="note muted">About missing identity diagnostics</summary><p class="note">If distance and threshold remain unavailable, deploy the updated src/session.py on the spoof server. Older versions report matches but omit failed-match distances.</p></details>
+    </section>
+  </div>
+</main>
+<canvas id="canvas" hidden></canvas>
+<script>
+"use strict";
+// EDIT VARIABLES HERE. Or enter credentials in the form.
+const USERNAME = "";
+const PASSWORD = "";
+const EXPECTED_MODEL = "buffalo_l";
+const EXPECTED_DIMENSIONS = 512;
+const SEND_FPS = 8;
+// Remote URLs and the spoof API key are configured in serve_spoof_web.py.
+
+const $ = id => document.getElementById(id);
+const prompts = {turn_left:"Turn your head LEFT",turn_right:"Turn your head RIGHT",close_left_eye:"Close your LEFT eye only",close_right_eye:"Close your RIGHT eye only",smile:"SMILE"};
+let socket = null, camera = null, timer = null, deadline = null;
+let active = false, ready = false, inFlight = false, encodingBusy = false;
+let generation = 0, action = "", sendAfter = 0, finalResult = null;
+let logLines = [], configReady = false;
+$("username").value = USERNAME;
+$("password").value = PASSWORD;
+
+function status(text, bad=false) { $("status").textContent=text; $("status").className=bad?"bad":""; }
+function eventLog(text) {
+  logLines.push(new Date().toLocaleTimeString()+"  "+text);
+  if(logLines.length>200) logLines.shift();
+  $("events").textContent=logLines.join("\n");
+  $("events").scrollTop=$("events").scrollHeight;
+}
+function metric(id, value, verdict=null) {
+  $(id).textContent=value;
+  $(id).className=verdict===null?"":(verdict?"good":"bad");
+}
+function numeric(value) { return Number.isFinite(value)?value.toFixed(4):"Not reported"; }
+function cleanup() {
+  active=false; ready=false; inFlight=false;
+  clearInterval(timer); clearTimeout(deadline); timer=null; deadline=null;
+  if(socket) { socket.onclose=null; socket.close(); socket=null; }
+  if(camera) { camera.getTracks().forEach(track=>track.stop()); camera=null; }
+  $("video").srcObject=null;
+  $("start").disabled=false; $("stop").disabled=true;
+}
+function fail(message) {
+  generation++;
+  cleanup(); status(message,true); eventLog(message);
+  $("prompt").textContent="Test stopped";
+}
+async function jsonRequest(path, options={}) {
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),20000);
+  try {
+    const response=await fetch(path,{...options,signal:controller.signal,cache:"no-store",credentials:"omit",redirect:"error"});
+    if(!response.ok) throw new Error(`HTTP ${response.status} at ${path}. Check login, permissions or local gateway logs.`);
+    const data=await response.json();
+    if(!data||typeof data!=="object"||Array.isArray(data)) throw new Error("Invalid API response");
+    return data;
+  } finally { clearTimeout(timeout); }
+}
+function checkEmbedding(face) {
+  if(face.model_name!==EXPECTED_MODEL||!Array.isArray(face.embedding)||face.embedding.length!==EXPECTED_DIMENSIONS)
+    throw new Error(`Model mismatch: API returned ${face.model_name}; expected ${EXPECTED_MODEL}, ${EXPECTED_DIMENSIONS} values.`);
+  if(!face.embedding.every(x=>typeof x==="number"&&Number.isFinite(x))||!face.embedding.some(x=>x!==0))
+    throw new Error("Invalid saved embedding");
+}
+function showIdentity(info) {
+  if(!info) return;
+  metric("distance",numeric(info.distance)); metric("threshold",numeric(info.threshold));
+}
+function handleMessage(message) {
+  const kind=message.type;
+  $("raw").textContent=JSON.stringify(message,null,2);
+  eventLog(`${kind}: ${message.reason||message.action||message.message||""}`);
+  if(["ack","action_result","throttled","frame_rejected"].includes(kind)) inFlight=false;
+  if(typeof message.is_real==="boolean") metric("live",message.is_real?"Live":"Not live",message.is_real);
+  if(Number.isFinite(message.score)) metric("score",numeric(message.score)+" / "+numeric(message.decision?.avg_score));
+  if(typeof message.face_verified==="boolean") metric("identity",message.face_verified?"YES":"NO",message.face_verified);
+  if(message.face_matches!==undefined) metric("matches",String(message.face_matches));
+  showIdentity(message.identity);
+  if(kind==="reference_ok") {
+    ready=true; status("Reference accepted. Looking for a live face and identity match…");
+    $("prompt").textContent="Look straight at the camera";
+    $("instruction").textContent="Keep both eyes open, relax your face, and use even lighting.";
+  } else if(kind==="ack") {
+    const remaining=message.preparation_remaining_seconds;
+    $("prompt").textContent=message.face_found===false?"No face detected":"Look straight, eyes open, no smile";
+    $("instruction").textContent=message.face_found===false
+      ?`Session ends without a face in ${message.no_face_remaining_seconds ?? 5}s`
+      :`Challenge begins after the neutral pose: ${Number.isFinite(remaining)?remaining.toFixed(1):3}s`;
+  } else if(kind==="liveness_passed"||kind==="challenge_next") {
+    action=message.action;
+    $("prompt").textContent=message.neutral_ready?(prompts[action]||action):"Return to neutral first";
+    $("instruction").textContent="Follow this single challenge. Anti-spoofing and identity checks continue.";
+    status("Challenge stage: anti-spoofing continues on the same frames.");
+  } else if(kind==="action_result") {
+    action=message.action||action;
+    $("prompt").textContent=message.neutral_ready?(prompts[action]||action):"Return to neutral first";
+    if(message.reason==="liveness_pending") $("prompt").textContent="Hold the action while liveness finishes";
+    $("instruction").textContent=`Step ${message.step||"?"}/${message.total_steps||"?"} · Matches ${message.match_count||0}/${message.required_matches||"?"}`;
+  } else if(kind==="throttled") {
+    sendAfter=performance.now()+Math.max(0,message.retry_after_ms||100);
+  } else if(kind==="frame_rejected") {
+    status("Frame rejected: "+message.reason,true);
+  } else if(kind==="final") {
+    finalResult=message;
+    showIdentity(message.decision?.identity);
+    metric("identity",message.decision?.face_verified?"YES":"NO",!!message.decision?.face_verified);
+    metric("live",message.decision?.liveness?"PASSED":"FAILED",!!message.decision?.liveness);
+    const passed=message.ok===true;
+    $("prompt").textContent=passed?"VERIFIED":"VERIFICATION FAILED";
+    $("instruction").textContent=message.reason;
+    status((passed?"PASSED: ":"FAILED: ")+message.reason,!passed);
+    if(["face_not_matched","identity_mismatch"].includes(message.reason)) {
+      $("diagnosis").hidden=false;
+      $("diagnosis").textContent="Identity verification failed. Check that this login belongs to the person on camera and that enrollment and spoof use the same buffalo_l weights and alignment. Inspect distance versus threshold above. Liveness success does not establish identity. If numbers are missing, update the spoof server's session.py diagnostics.";
+    }
+    $("download").disabled=false;
+    cleanup();
+  } else if(kind==="error"||kind==="proxy_error") {
+    fail(message.message||"Spoof service error");
+  }
+}
+function captureFrame(run) {
+  if(run!==generation||!active||!ready||inFlight||encodingBusy||!socket||socket.readyState!==WebSocket.OPEN||socket.bufferedAmount>0||performance.now()<sendAfter) return;
+  const video=$("video"), canvas=$("canvas");
+  if(video.readyState<2||!video.videoWidth) return;
+  const scale=Math.min(1,960/Math.max(video.videoWidth,video.videoHeight));
+  canvas.width=Math.round(video.videoWidth*scale); canvas.height=Math.round(video.videoHeight*scale);
+  canvas.getContext("2d").drawImage(video,0,0,canvas.width,canvas.height);
+  encodingBusy=true;
+  canvas.toBlob(blob=>{
+    encodingBusy=false;
+    if(run!==generation||!active||!socket||socket.readyState!==WebSocket.OPEN) return;
+    if(!blob) { fail("Camera frame encoding failed"); return; }
+    try { inFlight=true; socket.send(blob); }
+    catch { fail("Could not send camera frame"); }
+  },"image/jpeg",0.8);
+}
+$("form").addEventListener("submit",async event=>{
+  event.preventDefault(); if(active) return;
+  if(!configReady) { status("Start serve_spoof_web.py and open http://127.0.0.1:8080",true); return; }
+  const run=++generation;
+  active=true; ready=false; inFlight=false; finalResult=null; action="";
+  $("start").disabled=true; $("stop").disabled=false; $("download").disabled=true;
+  $("diagnosis").hidden=true; logLines=[]; $("events").textContent=""; $("raw").textContent="{}";
+  for(const id of ["live","score","identity","matches","distance","threshold"]) metric(id,"—");
+  try {
+    status("Logging in to FACE API…");
+    const login=await jsonRequest("/api/auth/login",{
+      method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},
+      body:new URLSearchParams({grant_type:"password",username:$("username").value.trim(),password:$("password").value})
+    });
+    if(run!==generation) return;
+    if(typeof login.access_token!=="string"||!login.access_token.trim()||
+       typeof (login.token_type??"bearer")!=="string"||(login.token_type??"bearer").toLowerCase()!=="bearer")
+      throw new Error("Invalid bearer token response");
+    const face=await jsonRequest("/api/me/face-encoding",{headers:{Authorization:`Bearer ${login.access_token}`}});
+    if(run!==generation) return;
+    checkEmbedding(face);
+    $("profile").textContent=`Profile ${face.profile_id} · ${face.model_name} · ${face.embedding.length} dimensions`;
+    eventLog("Reference fetched for profile "+face.profile_id+" (embedding and token are not logged).");
+    status("Allow access to your camera…");
+    const stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{width:{ideal:640},height:{ideal:480},facingMode:"user"}});
+    if(run!==generation) { stream.getTracks().forEach(track=>track.stop()); return; }
+    camera=stream; $("video").srcObject=stream; await $("video").play();
+    if(run!==generation) return;
+    status("Connecting to the remote spoof service through the local gateway…");
+    socket=new WebSocket(`${location.protocol==="https:"?"wss":"ws"}://${location.host}/ws/stream`);
+    socket.onopen=()=>{
+      if(run!==generation) return;
+      socket.send(JSON.stringify({type:"reference",model_name:face.model_name,embedding:face.embedding}));
+      timer=setInterval(()=>captureFrame(run),1000/SEND_FPS);
+    };
+    socket.onmessage=event=>{
+      if(run!==generation) return;
+      try { handleMessage(JSON.parse(event.data)); }
+      catch(error) { fail("Invalid server message: "+error.message); }
+    };
+    socket.onerror=()=>{ if(run===generation) fail("WebSocket connection error. Check the local gateway and spoof service logs."); };
+    socket.onclose=()=>{ if(run===generation&&active&&!finalResult) fail("Connection closed before a final result."); };
+    deadline=setTimeout(()=>{ if(run===generation&&active) fail("No final result within 75 seconds."); },75000);
+  } catch(error) {
+    if(run===generation) fail(error.name==="NotAllowedError"?"Camera access denied. Allow it in your browser settings.":error.message);
+  }
+});
+$("stop").addEventListener("click",()=>{ generation++; cleanup(); status("Stopped."); $("prompt").textContent="Stopped"; });
+$("download").addEventListener("click",()=>{
+  if(!finalResult) return;
+  const url=URL.createObjectURL(new Blob([JSON.stringify(finalResult,null,2)],{type:"application/json"}));
+  const a=document.createElement("a"); a.href=url; a.download="spoof_result.json"; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+});
+window.addEventListener("beforeunload",cleanup);
+jsonRequest("/config").then(config=>{
+  configReady=true;
+  $("upstream").textContent=`FACE API: ${config.face_api_url} · Spoof: ${config.spoof_ws_url}`;
+  status(config.key_configured?"Ready. Enter your FACE login and start the camera test.":"Set SPOOF_API_KEY in serve_spoof_web.py and restart the gateway.",!config.key_configured);
+}).catch(()=>status("Run serve_spoof_web.py, then open http://127.0.0.1:8080. Opening the HTML file directly will not work.",true));
+</script>
+</body>
+</html>

@@ -19,7 +19,7 @@ USERNAME = ""
 PASSWORD = ""
 
 # Replace localhost with the host running your spoof service.
-SPOOF_WS_URL = "ws://127.0.0.1:8000/ws/stream"
+SPOOF_WS_URL = "wss://spoof.wcoin.uz/ws/stream"
 SPOOF_API_KEY = ""  # Same value as API_KEY in the spoof server's .env.
 
 CAMERA_INDEX = 0
@@ -159,12 +159,17 @@ def run_camera_test(embedding):
                 if kind in ("ack", "action_result", "throttled", "frame_rejected"):
                     waiting = False
                 if kind == "ack":
+                    remaining = message.get("preparation_remaining_seconds", 3)
+                    prompt = (f"No face: session ends in {message.get('no_face_remaining_seconds', 5)}s"
+                              if message.get("face_found") is False else
+                              f"Look forward, eyes open, no smile: {remaining:.1f}s")
                     status = (f"Live: {message.get('is_real')} | "
                               f"Score: {message.get('score', 0):.3f} | "
                               f"Identity: {message.get('face_verified')}")
                 elif kind in ("liveness_passed", "challenge_next"):
                     action = message["action"]
-                    prompt = "Return to neutral: center, eyes open, no smile"
+                    prompt = (PROMPTS.get(action, action) if message.get("neutral_ready")
+                              else "Return to neutral: center, eyes open, no smile")
                     status = "Next: " + PROMPTS.get(action, action)
                     print(f"Challenge: {action}. Return to neutral first.")
                 elif kind == "action_result":

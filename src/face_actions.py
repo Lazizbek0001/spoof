@@ -14,6 +14,7 @@ import numpy as np
 class FaceActionResult:
     face_found: bool
 
+    pose_valid: bool = False
     head_direction: str = "unknown"
     pitch: float = 0.0
     yaw: float = 0.0
@@ -159,16 +160,22 @@ class FaceActionAnalyzer:
             dtype=np.float64,
         )
 
-        if matrix.shape[0] < 3 or matrix.shape[1] < 3:
-            return 0.0, 0.0, 0.0
+        if matrix.ndim != 2 or matrix.shape[0] < 3 or matrix.shape[1] < 3:
+            raise ValueError("invalid_head_pose")
 
+        # MediaPipe matrices may contain scale/shear. Project onto a proper
+        # rotation before extracting angles; RQ decomposition can flip axes.
         rotation = matrix[:3, :3]
-
-        angles = cv2.RQDecomp3x3(rotation)[0]
-
-        pitch = float(angles[0])
-        yaw = float(angles[1])
-        roll = float(angles[2])
+        if not np.isfinite(rotation).all() or abs(np.linalg.det(rotation)) < 1e-8:
+            raise ValueError("invalid_head_pose")
+        u, _, vt = np.linalg.svd(rotation)
+        correction = np.eye(3)
+        correction[2, 2] = np.linalg.det(u @ vt)
+        rotation = u @ correction @ vt
+        pitch = float(np.degrees(np.arctan2(-rotation[1, 2], rotation[1, 1])))
+        yaw = float(np.degrees(np.arctan2(rotation[0, 2],
+                                        np.hypot(rotation[0, 0], rotation[0, 1]))))
+        roll = float(np.degrees(np.arctan2(rotation[1, 0], rotation[0, 0])))
 
         return pitch, yaw, roll
 
@@ -188,14 +195,21 @@ class FaceActionAnalyzer:
         smile_right = scores.get("mouthSmileRight", 0.0)
         smile_score = (smile_left + smile_right) / 2.0
 
-        pitch, yaw, roll = self._head_pose(result)
+        pose_valid = bool(result.facial_transformation_matrixes)
+        try:
+            pitch, yaw, roll = self._head_pose(result)
+        except (ValueError, np.linalg.LinAlgError):
+            pose_valid = False
+            pitch = yaw = roll = 0.0
 
         if self.invert_yaw:
             yaw = -yaw
 
-        if yaw <= -self.yaw_threshold:
-            head_direction = "left"
+        if not pose_valid:
+            head_direction = "unknown"
         elif yaw >= self.yaw_threshold:
+            head_direction = "left"
+        elif yaw <= -self.yaw_threshold:
             head_direction = "right"
         elif pitch <= -self.pitch_threshold:
             head_direction = "up"
@@ -209,6 +223,7 @@ class FaceActionAnalyzer:
 
         return FaceActionResult(
             face_found=True,
+            pose_valid=pose_valid,
             head_direction=head_direction,
             pitch=round(pitch, 2),
             yaw=round(yaw, 2),

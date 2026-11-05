@@ -15,7 +15,7 @@ CONFIG = SimpleNamespace(
     min_avg_score=0.9, required_real_ratio=0.8, face_matches_required=2,
     action_matches_required=2, neutral_frames_required=2, min_action_seconds=0,
     challenge_steps=2, identity_check_interval=5, max_consecutive_spoof_frames=3,
-    max_frame_fps=10,
+    max_frame_fps=10, preparation_seconds=3, no_face_seconds=5,
 )
 
 
@@ -60,6 +60,44 @@ class Socket:
 
 
 class SessionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_identity_distances_are_reported_without_changing_decision(self):
+        self.session.identity_verified = False
+        self.session.stage = "antispoof"
+
+        async def mismatch(frame):
+            return {"verified": False, "distance": 0.72,
+                    "similarity": 0.28, "threshold": 0.40}
+
+        self.session.check_identity = mismatch
+        self.session.neutral_since = self.session.loop.time() - 3
+        for index in range(1, 4):
+            self.session.frame_index = index
+            done = await self.session.stage_antispoof(object())
+        self.assertFalse(done)
+        self.assertEqual(self.session.stage, "action")
+        self.result["ok"] = True
+        self.session.challenge.neutral_count = 2
+        await self.session.stage_action(object())
+        await self.session.stage_action(object())
+        final = self.finals()[-1]
+        self.assertFalse(final["ok"])
+        self.assertEqual(final["reason"], "face_not_matched")
+        diagnostics = final["decision"]["identity"]
+        self.assertEqual(diagnostics["distance"], 0.72)
+        self.assertEqual(diagnostics["best_distance"], 0.72)
+        self.assertEqual(diagnostics["threshold"], 0.40)
+        self.assertGreaterEqual(diagnostics["checks"], 3)
+        self.assertTrue(diagnostics["face_found"])
+        acks = [message for message in self.ws.messages if message["type"] == "ack"]
+        self.assertEqual(acks[-1]["identity"]["distance"], 0.72)
+        self.assertEqual(self.session.face_matches, 0)
+
+    async def test_identity_no_face_is_distinguished_from_a_distance_mismatch(self):
+        self.session.record_identity(None)
+        info = self.session.identity_diagnostics()
+        self.assertFalse(info["face_found"])
+        self.assertIsNone(info["distance"])
+
     async def test_wrong_reference_model_is_rejected(self):
         self.ws.app.state.recognizer = SimpleNamespace(MODEL="buffalo_l")
         error = self.session.set_reference({
@@ -97,6 +135,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.session.check_liveness = live
         self.session.check_identity = identity
         self.ws.app.state.face_analyzer.check_action = lambda frame, action: self.result
+        self.ws.app.state.face_analyzer.analyze = lambda frame: SimpleNamespace(to_dict=lambda: self.result["analysis"])
 
     async def tick(self, *, action=False, real=True):
         self.session.frame_index += 1
@@ -195,7 +234,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             self.session.last_frame_at = float("-inf")
             return next(messages)
 
-        async def analyze(frame):
+        async def analyze(frame, **kwargs):
             calls.append(frame)
             return False
 
@@ -220,7 +259,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             self.session.last_frame_at = float("-inf")
             return next(messages)
 
-        async def analyze(frame):
+        async def analyze(frame, **kwargs):
             return False
 
         self.session.stage_antispoof = analyze
@@ -236,3 +275,92 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.session.check_liveness = timeout
         with self.assertRaises(asyncio.TimeoutError):
             await self.session.stage_action(object())
+
+
+class TimingTests(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = SessionTests.asyncSetUp
+    tick = SessionTests.tick
+    finals = SessionTests.finals
+    async def test_preparation_advances_after_three_seconds_without_full_window(self):
+        self.session.stage = "antispoof"
+        self.session.neutral_since = self.session.loop.time() - 2.9
+        self.assertFalse(await self.session.stage_antispoof(object()))
+        self.assertEqual(self.session.stage, "antispoof")
+        self.session.neutral_since = self.session.loop.time() - 3.0
+        self.assertFalse(await self.session.stage_antispoof(object()))
+        self.assertEqual(self.session.stage, "action")
+        self.assertTrue(self.ws.messages[-1]["neutral_ready"])
+        self.assertFalse(self.ws.messages[-1]["liveness_complete"])
+
+    async def test_non_neutral_pose_restarts_preparation(self):
+        self.session.neutral_since = self.session.loop.time() - 3
+        self.result["analysis"]["smiling"] = True
+        await self.session.stage_antispoof(object())
+        self.assertIsNone(self.session.neutral_since)
+        self.assertNotEqual(self.ws.messages[-1]["type"], "liveness_passed")
+
+    async def test_missing_face_skips_expensive_models(self):
+        self.result["analysis"]["face_found"] = False
+        async def forbidden(frame):
+            raise AssertionError("No face should skip inference")
+        self.session.check_liveness = forbidden
+        self.session.check_identity = forbidden
+        await self.session.stage_antispoof(object())
+        self.assertFalse(self.ws.messages[-1]["face_found"])
+
+    async def test_no_frames_ends_after_face_deadline(self):
+        self.session.face_deadline = self.session.loop.time() + 0.02
+        async def silent(ws, remaining):
+            await asyncio.sleep(remaining)
+            raise asyncio.TimeoutError
+        with patch.object(TARGET, "receive_message", silent):
+            await self.session.run()
+        self.assertEqual(self.finals()[-1]["reason"], "no_face_timeout")
+
+    async def test_one_challenge_finishes_only_with_liveness_and_identity(self):
+        self.session.challenge = ChallengeSequence(steps=1, neutral_frames=2,
+            action_frames=2, min_action_seconds=0, actions=["smile"])
+        for action in (False, False, True):
+            self.assertFalse(await self.tick(action=action))
+        self.assertTrue(await self.tick(action=True))
+        self.assertTrue(self.finals()[-1]["ok"])
+        self.assertEqual(len(self.session.challenge.completed), 1)
+
+    async def test_turn_uses_neutral_baseline_and_anatomical_direction(self):
+        self.session.action = "turn_left"
+        self.session.neutral_yaw = 8
+        self.result["analysis"]["yaw"] = 25
+        self.result["analysis"]["pose_valid"] = True
+        self.result["ok"] = False
+        await self.session.stage_action(object())
+        event = self.ws.messages[-1]
+        self.assertTrue(event["detected"])
+        self.result["analysis"]["yaw"] = -25
+        await self.session.stage_action(object())
+        self.assertFalse(self.ws.messages[-1]["detected"])
+
+    async def test_repeated_empty_frames_wait_full_five_seconds(self):
+        now = [0.0]
+        self.session.loop = SimpleNamespace(time=lambda: now[0])
+        self.session.deadline = 60
+        self.session.face_deadline = 5
+        self.session.stage = "antispoof"
+        self.session.session_id = "default"
+        self.result["analysis"]["face_found"] = False
+        async def receive(ws, remaining):
+            now[0] += 1
+            return {"type": "frame", "frame": b"blank"}
+        with patch.object(TARGET, "receive_message", receive), \
+             patch.object(TARGET, "decode_frame", lambda frame: frame):
+            await self.session.run()
+        self.assertEqual(now[0], 5)
+        self.assertEqual(self.finals()[-1]["reason"], "no_face_timeout")
+        self.assertEqual(self.identity_calls, 0)
+
+    async def test_face_presence_refreshes_five_second_deadline(self):
+        self.session.loop = SimpleNamespace(time=lambda: 10.0)
+        self.session.face_deadline = 12
+        self.session.observe_face({"face_found": False})
+        self.assertEqual(self.session.face_deadline, 12)
+        self.session.observe_face({"face_found": True})
+        self.assertEqual(self.session.face_deadline, 15)

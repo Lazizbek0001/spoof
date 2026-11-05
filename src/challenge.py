@@ -47,7 +47,7 @@ class ChallengeProgress:
 class ChallengeSequence:
     """Unpredictable ordered prompts, each requiring a fresh neutral transition."""
 
-    def __init__(self, *, steps=3, neutral_frames=2, action_frames=2,
+    def __init__(self, *, steps=1, neutral_frames=2, action_frames=2,
                  min_action_seconds=0.2, actions=None):
         if steps < 1 or neutral_frames < 1 or action_frames < 1 or min_action_seconds < 0:
             raise ValueError("Invalid challenge configuration")
