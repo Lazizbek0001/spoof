@@ -49,7 +49,8 @@ class VerificationPolicy:
     required_real_ratio: float
     # Identity: consecutive matching checks on frames the anti-spoof model calls real.
     face_matches_required: int
-    # Cosine distance accepted as a match. None = the recogniser's model default.
+    # Cosine distance accepted as a match. None = FACE_COSINE_DISTANCE_THRESHOLD
+    # (buffalo_l, default 0.40). Uncalibrated: tune with genuine/impostor samples.
     face_distance_threshold: float | None
 
     def validate(self) -> None:
@@ -59,8 +60,8 @@ class VerificationPolicy:
             raise ValueError(f"{self.name}: score and ratio thresholds must be in (0, 1]")
         if self.face_matches_required < 1:
             raise ValueError(f"{self.name}: face_matches_required must be positive")
-        if self.face_distance_threshold is not None and not 0 < self.face_distance_threshold < 2:
-            raise ValueError(f"{self.name}: face_distance_threshold must be in (0, 2)")
+        if self.face_distance_threshold is not None and not 0 < self.face_distance_threshold < 1:
+            raise ValueError(f"{self.name}: face_distance_threshold must be in (0, 1)")
 
 
 # Used when the challenge runs: unchanged from the original flow.
@@ -82,7 +83,7 @@ EASED_POLICY = VerificationPolicy(
     min_avg_score=_float("NO_CHALLENGE_MIN_AVG_SCORE", 0.80),
     required_real_ratio=_float("NO_CHALLENGE_REAL_RATIO", 0.75),
     face_matches_required=_int("NO_CHALLENGE_FACE_MATCHES", 2),
-    face_distance_threshold=_optional_float("NO_CHALLENGE_FACE_DISTANCE") or 0.35,
+    face_distance_threshold=_optional_float("NO_CHALLENGE_FACE_DISTANCE") or 0.45,
 )
 
 
@@ -94,12 +95,9 @@ class Settings:
     max_sessions: int = _int("MAX_SESSIONS", 200)
 
     # Thread pools. CPU: decode, face bbox, crops, MediaPipe.
-    # Recog: DeepFace / TensorFlow (more than 2 only adds contention).
+    # Recognition: one shared InsightFace model; avoid excess queued work.
     cpu_workers: int = _int("CPU_WORKERS", min(4, max(2, (os.cpu_count() or 4) - 1)))
     recog_workers: int = _int("RECOG_WORKERS", 2)
-
-    # DeepFace detector used for the probe and for POST /embed (must be the same).
-    recog_detector: str = os.getenv("RECOG_DETECTOR", "retinaface").strip() or "retinaface"
 
     # Anti-spoof GPU micro-batching
     max_batch: int = _int("MAX_BATCH", 64)
@@ -115,14 +113,16 @@ class Settings:
     # CHALLENGE_CLIENT_CHOICE lets a client switch it with {"challenge": bool}.
     challenge_default: bool = _bool("CHALLENGE_DEFAULT", True)
     challenge_client_choice: bool = _bool("CHALLENGE_CLIENT_CHOICE", True)
-    challenge_steps: int = _int("CHALLENGE_STEPS", 3)
+    challenge_steps: int = 1  # One random challenge per verification.
+    preparation_seconds: float = 3.0
+    no_face_seconds: float = 5.0
     neutral_frames_required: int = 2
     min_action_seconds: float = 0.2
     identity_check_interval: int = 5
     max_consecutive_spoof_frames: int = 3
 
-    # Stage 1 identity runs in the background; once liveness is satisfied,
-    # this many completed checks without a match fails the attempt.
+    # Without the challenge: once liveness is satisfied, this many completed
+    # identity checks without a verified match fail the attempt.
     identity_max_checks: int = _int("IDENTITY_MAX_CHECKS", 8)
 
     strict: VerificationPolicy = STRICT_POLICY

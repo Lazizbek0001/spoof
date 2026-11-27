@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 
 import numpy as np
 from fastapi import WebSocket
@@ -13,18 +14,20 @@ from src.frame_security import frame_fingerprint
 from src.helpers import antispoof, decode_frame, receive_message, run_in_pool
 from src.liveness import LivenessSession
 
-STAGE_ANTISPOOF = "antispoof"   # liveness + identity, from the same frames
-STAGE_ACTION = "action"         # random challenge prompts (only when enabled)
+STAGE_ANTISPOOF = "antispoof"   # preparation: liveness + identity, from the same frames
+STAGE_ACTION = "action"         # one random challenge (only when the challenge is on)
 
 MAX_REFERENCE_VECTORS = 10
 
 
-def decode_and_fingerprint(payload):
-    """One CPU-pool hop per frame: decode/resize, then hash the thumbnail."""
+def inspect_frame(payload, analyzer=None):
+    """One CPU-pool job per frame: decode/resize, fingerprint and, when the
+    caller needs it, the MediaPipe face/pose analysis."""
     frame = decode_frame(payload)
     if frame is None:
-        return None, None
-    return frame, frame_fingerprint(frame)
+        return None, None, None
+    analysis = analyzer.analyze(frame).to_dict() if analyzer is not None else None
+    return frame, frame_fingerprint(frame), analysis
 
 
 class _IdentityError(Exception):
@@ -41,9 +44,9 @@ class Session:
       {"type": "reset"} / {"type": "close"}
 
     "challenge": bool may also ride on a "reference" or JSON "frame" message.
-    With the challenge on, the strict policy applies and the flow is
-    anti-spoof + identity -> action prompts. With it off, the eased policy
-    applies and the session finishes as soon as liveness and identity hold.
+    With the challenge on, the strict policy applies: a timed neutral hold,
+    then one random action. With it off, the eased policy applies and the
+    session finishes as soon as liveness and identity hold.
 
     A reference must arrive before the first frame. It survives reset and
     session_id changes; sending a new "reference" replaces it.
@@ -66,13 +69,21 @@ class Session:
     def reset(self) -> None:
         self.stage = STAGE_ANTISPOOF
         self.policy = settings.policy_for(self.challenge_enabled)
+        self.neutral_since: float | None = None
+        self.neutral_yaw: float = 0.0
+        self.neutral_yaws = deque(maxlen=15)
+        self.face_deadline = self.loop.time() + settings.no_face_seconds
         self.frame_index = 0
         self.liveness = self.new_liveness()
         self.face_matches = 0
         self.identity_verified = False
-        self.identity_checks = 0          # completed stage-1 identity checks
-        self.identity_frame_real = False  # anti-spoof verdict of the frame being checked
         self.last_distance: float | None = None
+        self.best_distance: float | None = None
+        self.last_identity_threshold: float | None = None
+        self.last_similarity: float | None = None
+        self.identity_face_found: bool | None = None
+        self.identity_checks = 0
+        self.identity_frame_real = False  # anti-spoof verdict of the background check's frame
         self._discard_identity_task()
         self.challenge = ChallengeSequence(
             steps=settings.challenge_steps,
@@ -95,11 +106,29 @@ class Session:
 
     @property
     def remaining(self) -> float:
-        return max(0.0, self.deadline - self.loop.time())
+        return max(0.0, min(self.deadline, self.face_deadline) - self.loop.time())
 
     @property
     def elapsed(self) -> float:
         return self.loop.time() - self.started
+
+    def observe_face(self, analysis: dict) -> bool:
+        found = bool(analysis.get("face_found"))
+        if found:
+            self.face_deadline = self.loop.time() + settings.no_face_seconds
+        return found
+
+    @staticmethod
+    def is_neutral(analysis: dict) -> bool:
+        return bool(
+            analysis.get("face_found") and analysis.get("head_direction") == "center"
+            and not analysis.get("left_eye_closed")
+            and not analysis.get("right_eye_closed") and not analysis.get("smiling")
+        )
+
+    async def deadline_failure(self) -> None:
+        reason = "no_face_timeout" if self.loop.time() >= self.face_deadline else "timeout"
+        await self.fail(self.stage, reason)
 
     # -- messages -------------------------------------------------------
 
@@ -113,6 +142,7 @@ class Session:
             decision={
                 "liveness": self.results.get("antispoof", {}).get("passed", False),
                 "face_verified": self.identity_verified,
+                "identity": self.identity_diagnostics(),
                 "challenge": self.challenge_enabled,
                 "policy": self.policy.name,
                 "action": self.action,
@@ -126,6 +156,31 @@ class Session:
 
     def passed(self, challenge: str, reason: str, **details) -> None:
         self.results[challenge] = {"passed": True, "reason": reason, "details": details}
+
+    def record_identity(self, result: dict | None) -> None:
+        """Record diagnostics even for failed matches; never alter the decision."""
+        self.identity_checks += 1
+        self.identity_face_found = result is not None
+        self.last_distance = result.get("distance") if result else None
+        self.last_identity_threshold = (
+            result.get("threshold") if result else
+            self.policy.face_distance_threshold
+            or getattr(getattr(self.state, "recognizer", None), "threshold", None))
+        self.last_similarity = result.get("similarity") if result else None
+        if self.last_distance is not None:
+            self.best_distance = (self.last_distance if self.best_distance is None
+                                  else min(self.best_distance, self.last_distance))
+
+    def identity_diagnostics(self) -> dict:
+        return {
+            "model": getattr(getattr(self.state, "recognizer", None), "MODEL", None),
+            "checks": self.identity_checks,
+            "face_found": self.identity_face_found,
+            "distance": self.last_distance,
+            "best_distance": self.best_distance,
+            "similarity": self.last_similarity,
+            "threshold": self.last_identity_threshold,
+        }
 
     # -- options ----------------------------------------------------------
 
@@ -145,6 +200,9 @@ class Session:
 
     def set_reference(self, message: dict) -> str | None:
         """Returns an error code, or None on success."""
+        model = message.get("model_name", message.get("model"))
+        if model is not None and model != self.state.recognizer.MODEL:
+            return "reference_model_mismatch"
         vectors = message.get("embeddings")
         if vectors is None and message.get("embedding") is not None:
             vectors = [message["embedding"]]
@@ -182,7 +240,7 @@ class Session:
         except ValueError:
             return None
 
-    # -- stage-1 identity: one check in flight, off the ack path ----------
+    # -- preparation identity: one check in flight, off the ack path ------
 
     def _start_identity(self, frame) -> None:
         self.identity_frame_real = False
@@ -213,16 +271,15 @@ class Session:
                 return  # recogniser busy: try again on a later frame
             raise _IdentityError(str(exc)) from exc
 
-        self.identity_checks += 1
         identity = task.result()
+        self.record_identity(identity)
         # Identity counts only on frames the anti-spoof model calls real,
         # so a photo of the victim cannot supply the matches.
         if self.identity_frame_real and identity and identity["verified"]:
             self.face_matches += 1
-            self.last_distance = identity["distance"]
         else:
             self.face_matches = 0
-        if self.face_matches >= self.policy.face_matches_required:
+        if not self.identity_verified and self.face_matches >= self.policy.face_matches_required:
             self.identity_verified = True
             self.passed("face_recognition", "face_matched",
                         matches=self.face_matches, distance=self.last_distance)
@@ -285,12 +342,22 @@ class Session:
                         1000 * (1.0 / settings.max_frame_fps - now + self.last_frame_at)))
                     continue
                 self.last_frame_at = now
-                frame, fingerprint = await run_in_pool(
-                    self.state.cpu_pool, decode_and_fingerprint, message.get("frame"),
+
+                # The action stage runs its own landmark analysis inside check_action.
+                preparing = self.stage == STAGE_ANTISPOOF
+                frame, fingerprint, preparation_analysis = await run_in_pool(
+                    self.state.cpu_pool, inspect_frame, message.get("frame"),
+                    self.state.face_analyzer if preparing else None,
                     timeout=self.remaining,
                 )
                 if frame is None:
                     await self.send(type="error", message="cannot_decode_frame")
+                    continue
+
+                # No-face frames skip the replay guard and every model, so an
+                # empty or covered camera ends with no_face_timeout.
+                if preparing and not preparation_analysis.get("face_found"):
+                    await self.stage_antispoof(frame, analysis=preparation_analysis)
                     continue
 
                 duplicate, replayed = self.replay_guard.observe(fingerprint)
@@ -305,19 +372,51 @@ class Session:
 
                 self.frame_index += 1
                 done = await (
-                    self.stage_antispoof(frame) if self.stage == STAGE_ANTISPOOF
+                    self.stage_antispoof(frame, analysis=preparation_analysis) if preparing
                     else self.stage_action(frame)
                 )
                 if done:
                     return
 
-            await self.fail(self.stage, "timeout", max_seconds=settings.max_connection_seconds)
+            await self.deadline_failure()
         except asyncio.TimeoutError:
-            await self.fail(self.stage, "timeout", max_seconds=settings.max_connection_seconds)
+            await self.deadline_failure()
 
     # -- stage 1: anti-spoof on every frame, identity in the background ---
 
-    async def stage_antispoof(self, frame) -> bool:
+    async def stage_antispoof(self, frame, *, analysis=None) -> bool:
+        # Cheap face/pose analysis precedes expensive inference when no face is visible.
+        if analysis is None:
+            analysis = (await run_in_pool(
+                self.state.cpu_pool, self.state.face_analyzer.analyze,
+                frame, timeout=self.remaining,
+            )).to_dict()
+        now = self.loop.time()
+        if not self.observe_face(analysis):
+            self.neutral_since = None
+            self.neutral_yaws.clear()
+            self.face_matches = 0
+            await self.send(type="ack", face_found=False, face_verified=self.identity_verified,
+                            preparation_remaining_seconds=(
+                                settings.preparation_seconds if self.challenge_enabled else 0.0),
+                            no_face_remaining_seconds=round(self.remaining, 2),
+                            challenge=self.challenge_enabled, policy=self.policy.name)
+            return False
+
+        preparation_remaining = 0.0
+        if self.challenge_enabled:
+            if self.is_neutral(analysis):
+                if self.neutral_since is None:
+                    self.neutral_since = now
+                self.neutral_yaws.append(float(analysis.get("yaw", 0.0)))
+                self.neutral_yaw = sum(self.neutral_yaws) / len(self.neutral_yaws)
+            else:
+                self.neutral_since = None
+                self.neutral_yaws.clear()
+            preparation_remaining = (
+                settings.preparation_seconds if self.neutral_since is None else
+                max(0.0, settings.preparation_seconds - now + self.neutral_since))
+
         try:
             self._consume_identity()
             started = False
@@ -349,9 +448,11 @@ class Session:
             return True
 
         await self.send(
-            type="ack", frame_index=self.frame_index,
+            type="ack", frame_index=self.frame_index, face_found=True,
+            preparation_remaining_seconds=round(preparation_remaining, 2),
             is_real=live["is_real"], score=live["score"], reason=live["reason"],
             face_matches=self.face_matches, face_verified=self.identity_verified,
+            identity={"checked": started, **self.identity_diagnostics()},
             identity_pending=self.identity_task is not None,
             identity_checks=self.identity_checks,
             challenge=self.challenge_enabled, policy=self.policy.name,
@@ -361,42 +462,52 @@ class Session:
         if decision.get("reason") == "screen_replay_detected":
             await self.fail("antispoof", "screen_replay_detected", decision=decision)
             return True
-        if not liveness_ok:
-            return False
-
-        if not self.identity_verified:
-            if self.identity_checks >= settings.identity_max_checks:
-                self.passed("antispoof", "liveness_passed",
-                            **{k: decision.get(k) for k in ("real_count", "fake_count", "real_ratio", "avg_score")})
-                await self.fail("face_recognition", "face_not_matched",
-                                matches=self.face_matches, checks=self.identity_checks)
-                return True
-            # Liveness holds; keep the window sliding while identity evidence arrives.
-            return False
-
-        self.passed("antispoof", "liveness_passed",
-                    **{k: decision.get(k) for k in ("real_count", "fake_count", "real_ratio", "avg_score")})
 
         if not self.challenge_enabled:
+            return await self.finish_without_challenge(decision, liveness_ok)
+
+        if preparation_remaining <= 0:
+            # Finish initial guidance by wall clock, not by inference frame count.
+            # Keep collecting liveness during the single random challenge.
+            self.stage = STAGE_ACTION
+            self.challenge.neutral_count = self.challenge.neutral_frames
+            await self.send(type="liveness_passed", ok=True, next_stage=STAGE_ACTION,
+                            action=self.action, neutral_ready=True, step=1,
+                            total_steps=settings.challenge_steps,
+                            liveness_complete=bool(decision.get("ok")))
+
+        return False
+
+    async def finish_without_challenge(self, decision: dict, liveness_ok: bool) -> bool:
+        """Eased policy: done once the liveness window and identity both hold."""
+        if not liveness_ok:
+            return False
+        summary = {k: decision.get(k) for k in ("real_count", "fake_count", "real_ratio", "avg_score")}
+        if self.identity_verified:
+            self.passed("antispoof", "liveness_passed", **summary)
             await self.final(True, "verification_complete")
             return True
-
-        self.stage = STAGE_ACTION
-        # Only challenge frames may supply challenge liveness evidence.
-        self.liveness = self.new_liveness()
-        await self.send(type="liveness_passed", ok=True, next_stage=STAGE_ACTION, action=self.action,
-                        step=1, total_steps=settings.challenge_steps)
+        if self.identity_checks >= settings.identity_max_checks:
+            self.passed("antispoof", "liveness_passed", **summary)
+            await self.fail("face_recognition", "face_not_matched",
+                            matches=self.face_matches, identity=self.identity_diagnostics())
+            return True
+        # Liveness holds; keep the window sliding while identity evidence arrives.
         return False
 
     # -- challenge: anti-spoof, action and (when due) identity on the SAME frame
 
     async def stage_action(self, frame) -> bool:
         try:
+            # A preparation-stage check may still be finishing; use it if done.
+            self._consume_identity()
             periodic = self.frame_index % settings.identity_check_interval == 0
-            # Identity is needed on periodic frames and on the frame that completes
-            # a step. Both are known (or predictable) up front, so run the check in
-            # parallel with the other two instead of after them.
-            with_identity = periodic or self.challenge.may_complete()
+            # Identity is mandatory on the frame that can complete the action and
+            # on periodic frames once verified; until verified, every trusted frame
+            # contributes unless a preparation check is still in flight. All of it
+            # runs in the same gather as anti-spoof and MediaPipe, not after them.
+            required = self.challenge.may_complete() or (self.identity_verified and periodic)
+            with_identity = required or (not self.identity_verified and self.identity_task is None)
             checks = [
                 self.check_liveness(frame),
                 run_in_pool(
@@ -419,6 +530,15 @@ class Session:
                 return True
 
             analysis = result.get("analysis") or {}
+            self.observe_face(analysis)
+            # Anatomical left is positive yaw for unmirrored MediaPipe input.
+            # Compare with the neutral pose to tolerate camera mounting offsets.
+            if self.action in ("turn_left", "turn_right") and analysis.get("pose_valid", True):
+                delta = float(analysis.get("yaw", 0.0)) - self.neutral_yaw
+                threshold = getattr(self.state.face_analyzer, "yaw_threshold", 15.0)
+                if "yaw" in analysis:
+                    result["ok"] = delta >= threshold if self.action == "turn_left" else delta <= -threshold
+                    analysis["relative_yaw"] = round(delta, 2)
             trusted = bool(live["is_real"] and live["score"] >= self.policy.min_avg_score)
             model_fake = not live["is_real"] and live["reason"].startswith("label=")
             self.spoof_streak = self.spoof_streak + 1 if model_fake else 0
@@ -426,27 +546,40 @@ class Session:
                 await self.fail("antispoof", "spoof_detected")
                 return True
 
-            neutral = bool(
-                analysis.get("face_found") and analysis.get("head_direction") == "center"
-                and not analysis.get("left_eye_closed")
-                and not analysis.get("right_eye_closed")
-                and not analysis.get("smiling")
-            )
+            neutral = self.is_neutral(analysis)
             progress = self.challenge.observe(
                 detected=bool(result["ok"]), face_found=bool(analysis.get("face_found")),
                 neutral=neutral, trusted=trusted, now=self.loop.time(),
             )
             self.action_matches = progress.matches
-            if trusted and (progress.step_complete or periodic):
-                if not with_identity:
-                    identity = await self.check_identity(frame)
-                if not (identity and identity["verified"]):
+            wants_identity = trusted and (
+                not self.identity_verified or progress.step_complete or periodic)
+            if wants_identity and not with_identity and (
+                    progress.step_complete or self.identity_verified):
+                # Safety net: the prediction above covers these frames.
+                identity = await self.check_identity(frame)
+                with_identity = True
+            # Otherwise an unverified frame is skipped while a preparation check
+            # is still in flight; that check's verdict lands on the next frame.
+            if wants_identity and with_identity:
+                self.record_identity(identity)
+                if identity and identity["verified"]:
+                    self.face_matches += 1
+                    if self.face_matches >= self.policy.face_matches_required:
+                        self.identity_verified = True
+                        self.passed("face_recognition", "face_matched", matches=self.face_matches)
+                else:
+                    self.face_matches = 0
+                    was_verified = self.identity_verified
                     self.identity_verified = False
-                    await self.fail("face_recognition", "identity_mismatch")
-                    return True
+                    if was_verified or progress.step_complete:
+                        await self.fail("face_recognition",
+                                        "identity_mismatch" if was_verified else "face_not_matched",
+                                        identity=self.identity_diagnostics())
+                        return True
 
             completed = progress.step_complete and (
-                not progress.sequence_complete or bool(decision.get("ok"))
+                not progress.sequence_complete or (bool(decision.get("ok")) and self.identity_verified)
             )
             await self.send(
                 type="action_result", action=self.action, detected=bool(result["ok"]),
@@ -460,6 +593,7 @@ class Session:
                 total_steps=settings.challenge_steps,
                 is_real=live["is_real"], score=live["score"],
                 liveness_reason=live["reason"], decision=decision,
+                face_verified=self.identity_verified, identity=self.identity_diagnostics(),
             )
             if not completed:
                 return False

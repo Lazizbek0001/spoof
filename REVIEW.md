@@ -6,17 +6,23 @@ Implementation and validation notes for the reviewed change.
 
 ## Behavior
 
-The existing preflight still checks identity and a 20-frame anti-spoof window.
-During the challenge, MiniFASNet and MediaPipe now analyze the same decoded frame
-concurrently. Preflight liveness evidence is cleared when the challenge starts;
-success requires a fresh challenge window, the action sequence, and identity
-verification on the final frame.
+The neutral guidance lasts for a continuous 3-second neutral pose, measured by
+server monotonic time rather than a 20-frame gate. The next processed frame after
+the hold starts one random challenge. If no usable single face appears for 5
+seconds, the session ends with `no_face_timeout`, including when frames stop.
+No-face preparation frames skip recognition and anti-spoof inference.
 
-There are three random prompts by default. Each prompt requires two neutral
-frames (face centered, both eyes open, no smile), followed by at least two
-matching frames spanning at least 0.2 seconds. Adjacent prompts differ.
-Return to neutral before every prompt; keep the final action until the server
-reports completion if it is still collecting liveness frames.
+Exactly one random prompt is issued. The preparation pose supplies its neutral
+transition; there is no second neutral wait. After a missing/untrusted frame,
+two fresh neutral frames are required again. The action requires two matching
+frames spanning at least 0.2 seconds. Liveness evidence is retained from
+preparation and updated on every challenge frame; final approval still requires
+a complete passing liveness window, the action, and verified identity.
+
+Head pose projects the MediaPipe matrix onto a proper rotation before angle
+extraction. Left/right use anatomical directions on unmirrored input; turns are
+measured relative to the average of the last 15 neutral-pose yaw readings.
+Real camera direction and accuracy must still be checked after deployment.
 
 Only frames classified live at score >= 0.90 can advance an action.
 Screen evidence classified as a hard replay rejects the attempt; three consecutive
@@ -33,9 +39,11 @@ wink requires the other eye to remain open.
 
 ## Optional challenge and the two verification policies
 
-The challenge stage can be skipped per connection. Without it the session ends
-after anti-spoof and identity alone, and those two checks use the eased policy;
-with it they use the strict policy, which is unchanged from the original flow.
+The challenge can be skipped per connection. With it on, the flow above runs
+unchanged under the strict policy. With it off, there is no neutral hold and
+no action: the session ends with `final` as soon as the anti-spoof window and
+identity both pass, under the eased policy. The no-face timeout, replay guard
+and screen-replay rejection apply in both modes.
 
 | Threshold | Strict (challenge on) | Eased (challenge off) | Env for eased |
 | --- | --- | --- | --- |
@@ -44,12 +52,15 @@ with it they use the strict policy, which is unchanged from the original flow.
 | Min average real score | 0.90 | 0.80 | `NO_CHALLENGE_MIN_AVG_SCORE` |
 | Real ratio | 0.80 | 0.75 | `NO_CHALLENGE_REAL_RATIO` |
 | Consecutive identity matches | 3 | 2 | `NO_CHALLENGE_FACE_MATCHES` |
-| Identity cosine distance | model default (0.30) | 0.35 | `NO_CHALLENGE_FACE_DISTANCE` |
+| buffalo_l cosine distance | `FACE_COSINE_DISTANCE_THRESHOLD` (0.40) | 0.45 | `NO_CHALLENGE_FACE_DISTANCE` |
+
+Both distance thresholds are uncalibrated starting points; tune them with
+genuine and impostor samples from your cameras.
 
 Server settings: `CHALLENGE_DEFAULT=1` is the mode a connection starts in and
 `CHALLENGE_CLIENT_CHOICE=1` lets a client change it. Set it to `0` to pin every
-connection to the default. `IDENTITY_MAX_CHECKS=8` is how many completed
-identity checks without a match fail the attempt once liveness holds.
+connection to the default. Without the challenge, `IDENTITY_MAX_CHECKS=8`
+completed identity checks without a match fail the attempt once liveness holds.
 
 Client side, any of these selects the mode; a change restarts the evidence:
 
@@ -61,41 +72,39 @@ Client side, any of these selects the mode; a change restarts the evidence:
 
 Replies (`options_ok`, `reference_ok`, `reset_ok`, every `ack`, and `final.decision`)
 carry `challenge` and `policy` (`"strict"` or `"eased"`). Without the challenge
-the first and only success event is `final` with `ok=true`; `liveness_passed`
-and the action events are never sent.
+`preparation_remaining_seconds` is always 0, and `liveness_passed` and the
+action events are never sent.
 
 Skipping the challenge removes the strongest replay defence and loosens the
 remaining two, so only allow it for flows that accept that trade.
 
 ## Latency changes
 
-- Stage 1 identity (DeepFace) never blocks the per-frame `ack`. One check
-  runs in the background at a time and its verdict is folded in on the first
-  frame after it completes, so the client keeps streaming (and can show
-  "verifying identity") while the recogniser works. The match streak still
-  counts only frames the anti-spoof model called real. `ack` now carries
-  `identity_pending` and `identity_checks`. Measured on a CPU-only host, the
-  ack went from one DeepFace latency per frame (seconds) to ~90 ms.
-- When liveness is satisfied but identity is not yet, the session keeps
-  collecting (the window keeps sliding) instead of failing at once; it fails
-  with `face_not_matched` after `IDENTITY_MAX_CHECKS` completed checks.
-- Challenge-time identity checks (every fifth frame and the step-completing
-  frame) run inside the same gather as anti-spoof and MediaPipe instead of
-  after them. The completing frame is predicted from the match count.
-- Decode and fingerprint run in one CPU-pool job. JPEG frames larger than
-  `MAX_FRAME_SIDE` decode at a reduced DCT scale (`Image.draft`), so a
-  1080p-4K camera frame no longer gets fully decoded only to be shrunk.
-- `RECOG_DETECTOR` selects the DeepFace detector for both the stream and
-  `POST /embed` (default `retinaface`; vectors must come from the same one).
+- Preparation-stage identity never blocks the per-frame `ack`. One check runs
+  in the background at a time and its verdict is folded in on the first frame
+  after it completes. Matches still count only on frames the anti-spoof model
+  called real. `ack` carries `identity_pending` and `identity_checks`.
+- Challenge-stage identity runs in the same gather as anti-spoof and MediaPipe
+  instead of after them. That covers the frame that can complete the action
+  (predicted from the match count), periodic checks once verified, and every
+  trusted frame until verified. A preparation check still in flight when the
+  challenge starts is reused instead of duplicated.
+- Decode, fingerprint and the preparation MediaPipe pre-check run as one
+  CPU-pool job instead of three. JPEG frames larger than `MAX_FRAME_SIDE`
+  decode at a reduced DCT scale, so a 1080p frame decodes in about 7 ms
+  instead of about 40 ms.
 
 ## Client protocol update required
 
-There is no client application in this repository. The initial
-`liveness_passed` event still starts the first action for compatibility. It is
-a preflight result, not verification success.
+Desktop and browser test clients are included under `scripts/`. The legacy
+`liveness_passed` event starts the action for compatibility; it now indicates
+preparation completion, not a liveness verdict. Inspect `liveness_complete` for
+the current window and accept only `final.ok=true`.
 
 Handle:
-- `liveness_passed`: show `action`, instruct the person to return to neutral first.
+- `ack`: display `preparation_remaining_seconds`; when `face_found=false`, display
+  `no_face_remaining_seconds`.
+- `liveness_passed`: show `action` immediately when `neutral_ready=true`.
 - `action_result`: display progress; `neutral_ready=false` means return to neutral.
   `step`, `total_steps`, `decision`, `score`, and `liveness_reason` expose progress.
 - `challenge_next`: show the new `action` and return-to-neutral instruction.
@@ -113,7 +122,7 @@ switch (message.type) {
   case "liveness_passed":
   case "challenge_next":
     currentAction = message.action;
-    showPrompt(currentAction, "Return to neutral, then perform the action");
+    showPrompt(currentAction, message.neutral_ready ? "Perform the action" : "Return to neutral first");
     break;
   case "action_result":
     if (!message.neutral_ready) showStatus("Return to neutral");
@@ -129,8 +138,8 @@ switch (message.type) {
 ```
 
 These function names are integration placeholders; connect them to your UI.
-For an immediate single-prompt rollout, `CHALLENGE_STEPS=1` preserves the number
-of prompts while retaining concurrent checks and the neutral transition.
+The server fixes the challenge count at one; an old `CHALLENGE_STEPS` environment
+variable no longer overrides it.
 
 ## Architecture and resources
 
@@ -164,11 +173,12 @@ Embedding requests have admission limits and return 429/503 under load.
 | `MAX_FRAME_BYTES` | 2 MiB encoded image |
 | `MAX_FRAME_PIXELS` | 4,000,000 before decompression |
 | `MAX_FRAME_SIDE` | 960 decoded pixels |
-| `CHALLENGE_STEPS` | 3 |
+| Challenge count | 1 (fixed) |
+| Neutral preparation | 3 seconds (challenge on only) |
+| Missing-face timeout | 5 seconds |
 | `CHALLENGE_DEFAULT` | 1 (challenge on unless the client opts out) |
 | `CHALLENGE_CLIENT_CHOICE` | 1 (client may send `"challenge": bool`) |
-| `IDENTITY_MAX_CHECKS` | 8 |
-| `RECOG_DETECTOR` | retinaface |
+| `IDENTITY_MAX_CHECKS` | 8 (challenge off only) |
 | `CPU_WORKERS` | 2-4 based on available CPUs |
 | `RECOG_WORKERS` | 2 |
 | `TORCH_NUM_THREADS` | 2 |
@@ -192,7 +202,8 @@ Policy/orchestration/resource tests run with standard Python without loading
 vision models. Optional vision smoke tests run when NumPy, OpenCV, Pillow,
 PyTorch, FastAPI and python-dotenv are installed; otherwise they explicitly skip.
 
-All 34 tests passed locally, including six optional vision smoke tests.
+Previous validation passed all 34 tests including six vision smoke tests.
+For the current timing change, see `TIMING_UPDATE.md` for the latest results.
 
 Local validation used Python 3.10 with PyTorch 2.8.0+cpu, NumPy 2.2.6 and OpenCV
 4.12.0. Both bundled MiniFASNet models loaded and produced finite two-item batch

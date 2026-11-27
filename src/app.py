@@ -52,7 +52,7 @@ async def lifespan(app: FastAPI):
             max_queue=settings.max_sessions,
         )
         state.face_analyzer = FaceActionAnalyzer(model_path=LANDMARKER_MODEL)
-        state.recognizer = FaceRecognizer(detector=settings.recog_detector)
+        state.recognizer = FaceRecognizer()
         state.active_sessions = 0
         state.active_embeddings = 0
 
