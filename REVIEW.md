@@ -31,6 +31,63 @@ changes within the connection. A reference replacement clears identity/challenge
 evidence. Multi-face frames are excluded by the three face pipelines. A left/right
 wink requires the other eye to remain open.
 
+## Optional challenge and the two verification policies
+
+The challenge stage can be skipped per connection. Without it the session ends
+after anti-spoof and identity alone, and those two checks use the eased policy;
+with it they use the strict policy, which is unchanged from the original flow.
+
+| Threshold | Strict (challenge on) | Eased (challenge off) | Env for eased |
+| --- | --- | --- | --- |
+| Liveness window (frames) | 20 | 10 | `NO_CHALLENGE_WINDOW_SIZE` |
+| Real frames in window | 16 | 8 | `NO_CHALLENGE_MIN_REAL_FRAMES` |
+| Min average real score | 0.90 | 0.80 | `NO_CHALLENGE_MIN_AVG_SCORE` |
+| Real ratio | 0.80 | 0.75 | `NO_CHALLENGE_REAL_RATIO` |
+| Consecutive identity matches | 3 | 2 | `NO_CHALLENGE_FACE_MATCHES` |
+| Identity cosine distance | model default (0.30) | 0.35 | `NO_CHALLENGE_FACE_DISTANCE` |
+
+Server settings: `CHALLENGE_DEFAULT=1` is the mode a connection starts in and
+`CHALLENGE_CLIENT_CHOICE=1` lets a client change it. Set it to `0` to pin every
+connection to the default. `IDENTITY_MAX_CHECKS=8` is how many completed
+identity checks without a match fail the attempt once liveness holds.
+
+Client side, any of these selects the mode; a change restarts the evidence:
+
+```json
+{"type": "options", "challenge": false}
+{"type": "reference", "embedding": [...], "challenge": false}
+{"type": "frame", "frame": "<base64>", "session_id": "...", "challenge": false}
+```
+
+Replies (`options_ok`, `reference_ok`, `reset_ok`, every `ack`, and `final.decision`)
+carry `challenge` and `policy` (`"strict"` or `"eased"`). Without the challenge
+the first and only success event is `final` with `ok=true`; `liveness_passed`
+and the action events are never sent.
+
+Skipping the challenge removes the strongest replay defence and loosens the
+remaining two, so only allow it for flows that accept that trade.
+
+## Latency changes
+
+- Stage 1 identity (DeepFace) never blocks the per-frame `ack`. One check
+  runs in the background at a time and its verdict is folded in on the first
+  frame after it completes, so the client keeps streaming (and can show
+  "verifying identity") while the recogniser works. The match streak still
+  counts only frames the anti-spoof model called real. `ack` now carries
+  `identity_pending` and `identity_checks`. Measured on a CPU-only host, the
+  ack went from one DeepFace latency per frame (seconds) to ~90 ms.
+- When liveness is satisfied but identity is not yet, the session keeps
+  collecting (the window keeps sliding) instead of failing at once; it fails
+  with `face_not_matched` after `IDENTITY_MAX_CHECKS` completed checks.
+- Challenge-time identity checks (every fifth frame and the step-completing
+  frame) run inside the same gather as anti-spoof and MediaPipe instead of
+  after them. The completing frame is predicted from the match count.
+- Decode and fingerprint run in one CPU-pool job. JPEG frames larger than
+  `MAX_FRAME_SIDE` decode at a reduced DCT scale (`Image.draft`), so a
+  1080p-4K camera frame no longer gets fully decoded only to be shrunk.
+- `RECOG_DETECTOR` selects the DeepFace detector for both the stream and
+  `POST /embed` (default `retinaface`; vectors must come from the same one).
+
 ## Client protocol update required
 
 There is no client application in this repository. The initial
@@ -108,6 +165,10 @@ Embedding requests have admission limits and return 429/503 under load.
 | `MAX_FRAME_PIXELS` | 4,000,000 before decompression |
 | `MAX_FRAME_SIDE` | 960 decoded pixels |
 | `CHALLENGE_STEPS` | 3 |
+| `CHALLENGE_DEFAULT` | 1 (challenge on unless the client opts out) |
+| `CHALLENGE_CLIENT_CHOICE` | 1 (client may send `"challenge": bool`) |
+| `IDENTITY_MAX_CHECKS` | 8 |
+| `RECOG_DETECTOR` | retinaface |
 | `CPU_WORKERS` | 2-4 based on available CPUs |
 | `RECOG_WORKERS` | 2 |
 | `TORCH_NUM_THREADS` | 2 |

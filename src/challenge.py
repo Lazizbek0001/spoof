@@ -92,6 +92,15 @@ class ChallengeSequence:
                     now - self.action_started >= self.min_action_seconds)
         return self._progress(complete)
 
+    def may_complete(self) -> bool:
+        """True when a detected action on the next frame could finish this step.
+
+        Lets the caller start the identity check for that frame concurrently
+        instead of after the action result is known.
+        """
+        return (self.neutral_count >= self.neutral_frames
+                and self.matches + 1 >= self.action_frames)
+
     def _progress(self, complete):
         return ChallengeProgress(
             self.neutral_count >= self.neutral_frames, self.matches, complete,

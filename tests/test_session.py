@@ -10,12 +10,21 @@ from unittest.mock import patch
 
 from src.challenge import ChallengeSequence
 
+STRICT = SimpleNamespace(
+    name="strict", window_size=3, min_real_frames=3, min_avg_score=0.9,
+    required_real_ratio=0.8, face_matches_required=2, face_distance_threshold=None,
+)
+EASED = SimpleNamespace(
+    name="eased", window_size=2, min_real_frames=2, min_avg_score=0.8,
+    required_real_ratio=0.7, face_matches_required=1, face_distance_threshold=0.35,
+)
 CONFIG = SimpleNamespace(
-    max_connection_seconds=60, window_size=3, min_real_frames=3,
-    min_avg_score=0.9, required_real_ratio=0.8, face_matches_required=2,
+    max_connection_seconds=60, strict=STRICT, eased=EASED,
+    policy_for=lambda challenge: STRICT if challenge else EASED,
     action_matches_required=2, neutral_frames_required=2, min_action_seconds=0,
     challenge_steps=2, identity_check_interval=5, max_consecutive_spoof_frames=3,
-    max_frame_fps=10,
+    max_frame_fps=10, challenge_default=True, challenge_client_choice=True,
+    identity_max_checks=4,
 )
 
 
@@ -35,6 +44,7 @@ def load_session():
         "src.config": SimpleNamespace(settings=CONFIG),
         "src.helpers": helpers,
         "src.frame_security": SimpleNamespace(frame_fingerprint=lambda frame: frame),
+        "src.executors": SimpleNamespace(CapacityError=type("CapacityError", (RuntimeError,), {})),
     }
     spec = importlib.util.spec_from_file_location(
         "_session_test_target", Path(__file__).parents[1] / "src/session.py")
@@ -229,3 +239,225 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.session.check_liveness = timeout
         with self.assertRaises(asyncio.TimeoutError):
             await self.session.stage_action(object())
+
+    async def test_step_completion_identity_runs_concurrently_with_action(self):
+        order = []
+
+        def action(frame, prompt):
+            order.append("action")
+            return self.result
+
+        async def identity(frame):
+            order.append("identity")
+            self.identity_calls += 1
+            return {"verified": True}
+
+        self.ws.app.state.face_analyzer.check_action = action
+        self.session.check_identity = identity
+        await self.tick()
+        await self.tick()
+        await self.tick(action=True)
+        self.assertEqual(self.identity_calls, 0)
+        order.clear()
+        self.assertFalse(await self.tick(action=True))
+        # Both ran inside one gather for the completing frame.
+        self.assertEqual(sorted(order), ["action", "identity"])
+        self.assertEqual(self.identity_calls, 1)
+
+
+class AntispoofStageTests(unittest.IsolatedAsyncioTestCase):
+    """Stage 1 with inference doubles: background identity and the skip option."""
+
+    async def asyncSetUp(self):
+        self.ws = Socket()
+        self.session = Session(self.ws)
+        self.session.references = ["reference"]
+        self.live = {"is_real": True, "score": 0.99, "reason": "label=1"}
+        self.identity_ok = True
+        self.identity_calls = 0
+        self.identity_gate = None
+
+        async def live(frame):
+            return self.live
+
+        async def identity(frame):
+            self.identity_calls += 1
+            if self.identity_gate is not None:
+                await self.identity_gate.wait()
+            return {"verified": self.identity_ok, "distance": 0.1}
+
+        self.session.check_liveness = live
+        self.session.check_identity = identity
+
+    async def tick(self, *, real=True):
+        # Between frames the server suspends in receive_message, which is when
+        # a finished background check gets to settle; model that turn here.
+        await asyncio.sleep(0)
+        self.session.frame_index += 1
+        self.live = {"is_real": real, "score": 0.99 if real else 0.1,
+                     "reason": "label=1" if real else "label=0"}
+        return await self.session.stage_antispoof(object())
+
+    def finals(self):
+        return [m for m in self.ws.messages if m["type"] == "final"]
+
+    def acks(self):
+        return [m for m in self.ws.messages if m["type"] == "ack"]
+
+    async def test_challenge_mode_moves_to_action_stage_with_strict_policy(self):
+        self.assertEqual(self.session.policy.name, "strict")
+        for _ in range(2):
+            self.assertFalse(await self.tick())
+        self.assertFalse(await self.tick())
+        self.assertEqual(self.session.stage, "action")
+        self.assertEqual(self.ws.messages[-1]["type"], "liveness_passed")
+        self.assertEqual(self.ws.messages[-1]["action"], self.session.action)
+        self.assertTrue(self.session.identity_verified)
+        self.assertEqual(self.finals(), [])
+
+    async def test_skipped_challenge_finishes_with_eased_policy(self):
+        self.assertIsNone(self.session.set_challenge(False))
+        self.assertEqual(self.session.policy.name, "eased")
+        self.assertIsNone(self.session.action)
+        self.assertFalse(await self.tick())
+        self.assertTrue(await self.tick())
+        final = self.finals()[-1]
+        self.assertTrue(final["ok"])
+        self.assertEqual(final["reason"], "verification_complete")
+        self.assertFalse(final["decision"]["challenge"])
+        self.assertEqual(final["decision"]["policy"], "eased")
+        self.assertTrue(final["decision"]["liveness"])
+        self.assertTrue(final["decision"]["face_verified"])
+
+    async def test_eased_distance_threshold_reaches_recogniser(self):
+        seen = []
+
+        async def run_in_pool(pool, func, *args, timeout):
+            seen.append(args)
+            return {"verified": True, "distance": 0.2}
+
+        self.session.set_challenge(False)
+        self.session.check_identity = Session.check_identity.__get__(self.session)
+        self.ws.app.state.recognizer = SimpleNamespace(verify=lambda *a: None)
+        with patch.object(TARGET, "run_in_pool", run_in_pool):
+            await self.session.check_identity(object())
+        self.assertEqual(seen[0][2], 0.35)
+
+    async def test_identity_never_blocks_the_ack(self):
+        self.identity_gate = asyncio.Event()
+        self.assertFalse(await self.tick())
+        self.assertFalse(await self.tick())
+        self.assertEqual(len(self.acks()), 2)
+        self.assertTrue(self.acks()[-1]["identity_pending"])
+        self.assertEqual(self.identity_calls, 1)  # one check in flight at a time
+        self.identity_gate.set()
+        # Liveness is ready on this frame but identity is not: keep collecting,
+        # with the ack still returned immediately and a new check in flight.
+        self.assertFalse(await self.tick())
+        self.assertTrue(self.acks()[-1]["decision"]["ok"])
+        self.assertTrue(self.acks()[-1]["identity_pending"])
+        self.assertEqual(self.session.stage, "antispoof")
+        self.assertFalse(await self.tick())
+        self.assertEqual(self.identity_calls, 2)
+        self.assertTrue(self.session.identity_verified)
+        self.assertEqual(self.session.stage, "action")
+
+    async def test_photo_frames_cannot_supply_identity_matches(self):
+        self.session.set_challenge(False)
+        for _ in range(3):
+            self.assertFalse(await self.tick(real=False))
+        self.assertEqual(self.session.face_matches, 0)
+        self.assertFalse(self.session.identity_verified)
+
+    async def test_wrong_person_fails_after_max_identity_checks(self):
+        self.identity_ok = False
+        self.session.set_challenge(False)
+        done = False
+        for _ in range(10):
+            done = await self.tick()
+            if done:
+                break
+        self.assertTrue(done)
+        final = self.finals()[-1]
+        self.assertEqual(final["reason"], "face_not_matched")
+        self.assertTrue(final["decision"]["liveness"])
+        self.assertFalse(final["decision"]["face_verified"])
+        self.assertGreaterEqual(self.identity_calls, CONFIG.identity_max_checks)
+
+    async def test_identity_failure_is_not_leaked(self):
+        async def broken(frame):
+            raise RuntimeError("internal recogniser failure")
+        self.session.check_identity = broken
+        self.assertFalse(await self.tick())
+        self.assertTrue(await self.tick())
+        self.assertEqual(self.finals()[-1]["reason"], "identity_error")
+        self.assertNotIn("internal recogniser failure", str(self.ws.messages))
+
+    async def test_recogniser_capacity_errors_are_retried(self):
+        calls = []
+
+        async def busy(frame):
+            calls.append(frame)
+            if len(calls) == 1:
+                raise TARGET.CapacityError("busy")
+            return {"verified": True, "distance": 0.1}
+
+        self.session.set_challenge(False)
+        self.session.check_identity = busy
+        self.assertFalse(await self.tick())
+        # The busy result is dropped without counting as a check and a fresh
+        # check starts for this frame; its verdict lands on the next one.
+        self.assertFalse(await self.tick())
+        self.assertEqual(self.acks()[-1]["identity_checks"], 0)
+        self.assertTrue(await self.tick())
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(self.finals()[-1]["ok"])
+
+    async def test_switching_mode_resets_evidence_and_can_be_locked(self):
+        self.assertFalse(await self.tick())
+        self.assertEqual(self.session.frame_index, 1)
+        self.assertIsNone(self.session.set_challenge(False))
+        self.assertEqual(self.session.frame_index, 0)
+        self.assertIsNone(self.session.identity_task)
+        self.assertEqual(self.session.set_challenge("no"), "challenge_must_be_boolean")
+        with patch.object(CONFIG, "challenge_client_choice", False):
+            self.assertEqual(self.session.set_challenge(True), "challenge_option_locked")
+            self.assertIsNone(self.session.set_challenge(False))  # unchanged is fine
+        self.assertFalse(self.session.challenge_enabled)
+
+    async def test_options_message_switches_mode_over_the_wire(self):
+        messages = iter([
+            {"type": "options", "challenge": False},
+            {"type": "frame", "frame": b"f1", "challenge": True},
+            {"type": "close"},
+        ])
+
+        async def receive(ws, remaining):
+            self.session.last_frame_at = float("-inf")
+            return next(messages)
+
+        async def analyze(frame):
+            return False
+
+        self.session.stage_antispoof = analyze
+        with patch.object(TARGET, "receive_message", receive), \
+             patch.object(TARGET, "decode_frame", lambda frame: frame):
+            await self.session.run()
+        options = [m for m in self.ws.messages if m["type"] == "options_ok"]
+        self.assertEqual(options[0]["challenge"], False)
+        self.assertEqual(options[0]["policy"], "eased")
+        self.assertTrue(self.session.challenge_enabled)
+        self.assertEqual(self.session.policy.name, "strict")
+
+    async def test_run_cancels_pending_identity_on_exit(self):
+        self.identity_gate = asyncio.Event()
+        messages = iter([{"type": "frame", "frame": b"f1"}, {"type": "close"}])
+
+        async def receive(ws, remaining):
+            self.session.last_frame_at = float("-inf")
+            return next(messages)
+
+        with patch.object(TARGET, "receive_message", receive), \
+             patch.object(TARGET, "decode_frame", lambda frame: frame):
+            await self.session.run()
+        self.assertIsNone(self.session.identity_task)

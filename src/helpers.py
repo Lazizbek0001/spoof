@@ -60,12 +60,21 @@ def decode_frame(payload) -> np.ndarray | None:
             return None
     if not isinstance(payload, (bytes, bytearray)) or not 0 < len(payload) <= settings.max_frame_bytes:
         return None
+    side = settings.max_frame_side
     try:
         with Image.open(io.BytesIO(payload)) as source:
-            if source.width * source.height > settings.max_frame_pixels:
+            w, h = source.size
+            if w * h > settings.max_frame_pixels:
                 return None
+            if max(w, h) > side:
+                # JPEG only (no-op otherwise): decode at a reduced DCT scale that
+                # still covers the target size, so a big camera frame is never
+                # fully decoded only to be shrunk afterwards. draft() keeps both
+                # dimensions >= the request, hence the aspect-correct box.
+                scale = side / max(w, h)
+                source.draft("RGB", (max(1, int(w * scale)), max(1, int(h * scale))))
             pil = ImageOps.exif_transpose(source).convert("RGB")
-            pil.thumbnail((settings.max_frame_side, settings.max_frame_side))
+            pil.thumbnail((side, side))
             return cv2.cvtColor(np.asarray(pil), cv2.COLOR_RGB2BGR)
     except Exception:
         return None

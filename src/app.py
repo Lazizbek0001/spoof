@@ -52,7 +52,7 @@ async def lifespan(app: FastAPI):
             max_queue=settings.max_sessions,
         )
         state.face_analyzer = FaceActionAnalyzer(model_path=LANDMARKER_MODEL)
-        state.recognizer = FaceRecognizer()
+        state.recognizer = FaceRecognizer(detector=settings.recog_detector)
         state.active_sessions = 0
         state.active_embeddings = 0
 
@@ -158,6 +158,11 @@ async def health():
         "runtime": get_runtime_info(),
         "active_sessions": app.state.active_sessions,
         "max_sessions": settings.max_sessions,
+        "challenge": {
+            "default": settings.challenge_default,
+            "client_choice": settings.challenge_client_choice,
+            "steps": settings.challenge_steps,
+        },
         "antispoof_batching": app.state.batcher.stats(),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
