@@ -14,7 +14,6 @@ import numpy as np
 from fastapi import WebSocket, WebSocketDisconnect
 from PIL import Image, ImageOps
 
-from face_util import gpu_utils as _gpu_utils  # noqa: F401  (must load before TF)
 from face_util.anti_spoof_infer import (
     finalize_antispoof,
     get_antispoof_model,

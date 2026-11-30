@@ -5,10 +5,7 @@ from functools import lru_cache
 
 
 # Do NOT set CUDA_VISIBLE_DEVICES="" here.
-# Leave it unset so PyTorch / TensorFlow can discover available GPUs.
-
-os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
-os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
+# Leave it unset so PyTorch / ONNX Runtime can discover available GPUs.
 
 
 # ---------------------------------------------------------------------------
@@ -53,86 +50,36 @@ def get_antispoof_runtime_info() -> dict:
 
 
 # ---------------------------------------------------------------------------
-# TensorFlow / DeepFace
+# ONNX Runtime / InsightFace recognition
 # ---------------------------------------------------------------------------
 
 @lru_cache(maxsize=1)
-def get_runtime_info() -> dict:
-    """
-    Kept backward-compatible with your face_verify_service.py.
-
-    Returns information about the TensorFlow / DeepFace runtime.
-    """
-
+def get_recognition_runtime_info() -> dict:
     info = {
         "device": "CPU",
-        "gpus": [],
-        "gpu_names": [],
-        "tf_version": "unknown",
-        "cuda_build": False,
+        "ort_version": "unknown",
+        "providers": [],
     }
 
     try:
-        import tensorflow as tf
+        import onnxruntime as ort
 
-        info["tf_version"] = tf.__version__
-        info["cuda_build"] = bool(
-            tf.test.is_built_with_cuda()
-        )
-
-        gpus = tf.config.list_physical_devices("GPU")
-
-        info["gpus"] = [
-            gpu.name
-            for gpu in gpus
-        ]
-
-        gpu_names = []
-
-        for gpu in gpus:
-            try:
-                details = (
-                    tf.config.experimental
-                    .get_device_details(gpu)
-                )
-
-                gpu_name = details.get(
-                    "device_name",
-                    gpu.name,
-                )
-
-            except Exception:
-                gpu_name = gpu.name
-
-            gpu_names.append(gpu_name)
-
-        info["gpu_names"] = gpu_names
-
-        if gpus:
+        info["ort_version"] = ort.__version__
+        info["providers"] = list(ort.get_available_providers())
+        if "CUDAExecutionProvider" in info["providers"]:
             info["device"] = "GPU"
-
-            # Prevent TensorFlow from immediately reserving
-            # almost all GPU memory.
-            for gpu in gpus:
-                try:
-                    tf.config.experimental.set_memory_growth(
-                        gpu,
-                        True,
-                    )
-                except RuntimeError:
-                    # TensorFlow GPU was already initialized.
-                    pass
-                except Exception:
-                    pass
-
-        else:
-            info["device"] = "CPU"
 
     except Exception as e:
         info["error"] = str(e)
-        info["device"] = "CPU"
 
     return info
+
+
+def get_runtime_info() -> dict:
+    return {
+        "antispoof": get_antispoof_runtime_info(),
+        "recognition": get_recognition_runtime_info(),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -141,73 +88,29 @@ def get_runtime_info() -> dict:
 
 def describe_runtime() -> str:
     anti = get_antispoof_runtime_info()
-    deep = get_runtime_info()
+    rec = get_recognition_runtime_info()
 
     lines = []
 
-    # PyTorch / MiniFAS
     if anti["device"] == "GPU":
-        lines.append(
-            "[GPU] Anti-spoof / PyTorch: GPU FOUND"
-        )
-        lines.append(
-            f"      GPU: {anti['gpu_name']}"
-        )
-        lines.append(
-            f"      Device: cuda:{anti['device_id']}"
-        )
-        lines.append(
-            f"      PyTorch: {anti['torch_version']}"
-        )
-        lines.append(
-            f"      CUDA: {anti['cuda_version']}"
-        )
-
+        lines.append("[GPU] Anti-spoof / PyTorch: GPU FOUND")
+        lines.append(f"      GPU: {anti['gpu_name']}")
+        lines.append(f"      Device: cuda:{anti['device_id']}")
+        lines.append(f"      PyTorch: {anti['torch_version']}")
+        lines.append(f"      CUDA: {anti['cuda_version']}")
     else:
-        lines.append(
-            "[GPU] Anti-spoof / PyTorch: GPU NOT FOUND -> using CPU"
-        )
-        lines.append(
-            f"      PyTorch: {anti['torch_version']}"
-        )
-
+        lines.append("[GPU] Anti-spoof / PyTorch: GPU NOT FOUND -> using CPU")
+        lines.append(f"      PyTorch: {anti['torch_version']}")
         if anti.get("error"):
-            lines.append(
-                f"      Error: {anti['error']}"
-            )
+            lines.append(f"      Error: {anti['error']}")
 
-    # TensorFlow / DeepFace
-    if deep["device"] == "GPU":
-        gpu_names = (
-            ", ".join(deep["gpu_names"])
-            if deep["gpu_names"]
-            else ", ".join(deep["gpus"])
-        )
-
-        lines.append(
-            "[GPU] DeepFace / TensorFlow: GPU FOUND"
-        )
-        lines.append(
-            f"      GPU: {gpu_names}"
-        )
-        lines.append(
-            f"      TensorFlow: {deep['tf_version']}"
-        )
-
+    if rec["device"] == "GPU":
+        lines.append("[GPU] Recognition / ONNX Runtime: CUDA provider available")
     else:
-        lines.append(
-            "[GPU] DeepFace / TensorFlow: GPU NOT FOUND -> using CPU"
-        )
-        lines.append(
-            f"      TensorFlow: {deep['tf_version']}"
-        )
-        lines.append(
-            f"      CUDA build: {deep['cuda_build']}"
-        )
-
-        if deep.get("error"):
-            lines.append(
-                f"      Error: {deep['error']}"
-            )
+        lines.append("[GPU] Recognition / ONNX Runtime: CUDA provider NOT available -> using CPU")
+    lines.append(f"      onnxruntime: {rec['ort_version']}")
+    lines.append(f"      Providers: {', '.join(rec['providers']) or 'none'}")
+    if rec.get("error"):
+        lines.append(f"      Error: {rec['error']}")
 
     return "\n".join(lines)

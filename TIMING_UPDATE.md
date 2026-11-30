@@ -15,8 +15,8 @@
 
 ## Deploy
 
-Pull `codex/challenge-replay-protection` on the spoof host, install the existing
-CPU/GPU and recognition requirements for that host, then restart `spoof`.
+Pull `codex/challenge-replay-protection` on the spoof host, install `requirements-cpu.txt` or `requirements-gpu.txt`
+(they now include InsightFace + ONNX Runtime) for that host, then restart `spoof`.
 Update the desktop or browser test client too; a custom frontend must handle
 `preparation_remaining_seconds`, `no_face_remaining_seconds`, and `neutral_ready`.
 

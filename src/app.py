@@ -2,20 +2,17 @@ from __future__ import annotations
 
 import os
 
-os.environ["TF_USE_LEGACY_KERAS"] = "1"
-os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 os.environ.setdefault("OMP_NUM_THREADS", "1")
-os.environ.setdefault("TF_NUM_INTRAOP_THREADS", "2")
-os.environ.setdefault("TF_NUM_INTEROP_THREADS", "1")
-os.environ.setdefault("TF_FORCE_GPU_ALLOW_GROWTH", "true")  # TF shares the GPU with torch
 
 import asyncio
+import secrets
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 import cv2
-from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+import numpy as np
+from fastapi import FastAPI, Header, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
 from face_util.anti_spoof_infer import infer_antispoof_batch
@@ -26,7 +23,7 @@ from src.executors import BoundedExecutor, CapacityError
 from src.face_actions import FaceActionAnalyzer
 from src.helpers import check_api_key, decode_frame, run_in_pool, warmup_antispoof, warmup_cpu_thread
 from src.recognition import FaceRecognizer
-from src.session import Session
+from src.session import MAX_REFERENCE_VECTORS, Session
 
 LANDMARKER_MODEL = Path(__file__).resolve().parent / "models" / "face_landmarker.task"
 
@@ -149,6 +146,102 @@ async def embed(body: EmbedRequest, x_api_key: str = Header(default="")):
     finally:
         state.active_embeddings -= 1
 
+
+
+# Several enrollment photos of one person, returned as a ready-to-send reference.
+MAX_VECTOR_IMAGES = MAX_REFERENCE_VECTORS
+# Largest cosine distance allowed between any two photos in one request.
+# Stops photos of different people from ending up in one reference set,
+# where any one of them would pass. Uncalibrated, like the match threshold.
+VECTOR_MAX_PAIR_DISTANCE = float(os.getenv("VECTOR_MAX_PAIR_DISTANCE", "0.60"))
+
+
+async def _vector_for_upload(state, upload: UploadFile) -> dict:
+    data = await upload.read(settings.max_frame_bytes + 1)
+    if not data:
+        return {"ok": False, "error": "empty_file"}
+    if len(data) > settings.max_frame_bytes:
+        return {"ok": False, "error": "file_too_large"}
+    frame = await run_in_pool(state.cpu_pool, decode_frame, data, timeout=10)
+    if frame is None:
+        return {"ok": False, "error": "cannot_decode_image"}
+    try:
+        face = await run_in_pool(state.recog_pool, state.recognizer.describe, frame, timeout=30)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc) or "face_not_usable"}
+    return {"ok": True, "det_score": face["det_score"], "bbox": face["bbox"],
+            "image_size": [int(frame.shape[1]), int(frame.shape[0])],
+            "embedding": face["embedding"]}
+
+
+@app.post("/vectors")
+async def create_vectors(request: Request, x_api_key: str = Header(default="")):
+    """
+    multipart/form-data with 1..10 image files (field name "images").
+    Returns one 512-value buffalo_l vector per usable photo, plus a
+    "reference" message that can be sent over /ws/stream unchanged.
+    """
+    if not (x_api_key and secrets.compare_digest(x_api_key, settings.api_key)):
+        raise HTTPException(401, "Invalid API key")
+
+    # Reject oversized bodies before any parsing when the client declares a size.
+    limit = MAX_VECTOR_IMAGES * (settings.max_frame_bytes + 64 * 1024)
+    try:
+        declared = int(request.headers.get("content-length", "0"))
+    except ValueError:
+        raise HTTPException(400, "invalid_content_length")
+    if declared > limit:
+        raise HTTPException(413, "request_too_large")
+
+    state = app.state
+    if state.active_embeddings >= settings.recog_workers * 2:
+        raise HTTPException(429, "Enrollment capacity reached")
+    state.active_embeddings += 1
+    try:
+        async with request.form(max_files=MAX_VECTOR_IMAGES,
+                                max_fields=MAX_VECTOR_IMAGES) as form:
+            uploads = [v for _, v in form.multi_items() if not isinstance(v, str)]
+            if not uploads:
+                raise HTTPException(400, "no_images")
+            results = []
+            for index, upload in enumerate(uploads):
+                result = await _vector_for_upload(state, upload)
+                results.append({"index": index, "filename": upload.filename, **result})
+    except CapacityError:
+        raise HTTPException(503, "Inference capacity reached")
+    except asyncio.TimeoutError:
+        raise HTTPException(504, "Inference timed out")
+    finally:
+        state.active_embeddings -= 1
+
+    embeddings = []
+    for r in results:
+        if r["ok"]:
+            r["embedding_index"] = len(embeddings)
+            embeddings.append(r.pop("embedding"))
+    if not embeddings:
+        raise HTTPException(422, {"error": "no_usable_face", "results": results})
+
+    rows = np.stack(embeddings)
+    max_distance = 0.0
+    if len(rows) > 1:
+        max_distance = float(1.0 - np.clip((rows @ rows.T).min(), -1.0, 1.0))
+    if max_distance > VECTOR_MAX_PAIR_DISTANCE:
+        raise HTTPException(422, {"error": "faces_do_not_match", "max_pair_distance":
+                                  round(max_distance, 4), "limit": VECTOR_MAX_PAIR_DISTANCE,
+                                  "results": results})
+
+    vectors = [row.tolist() for row in rows]
+    return {
+        "model": state.recognizer.MODEL,
+        "dim": state.recognizer.DIM,
+        "count": len(vectors),
+        "failed": len(results) - len(vectors),
+        "max_pair_distance": round(max_distance, 4),
+        "results": results,
+        "reference": {"type": "reference", "model_name": state.recognizer.MODEL,
+                      "embeddings": vectors},
+    }
 
 
 @app.get("/health")

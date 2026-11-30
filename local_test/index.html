@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Spoof · Local test</title>
+  <style>
+    :root{--bg:#101724;--card:#192334;--line:#304059;--ink:#edf2fa;--soft:#aebdd2;--dim:#7f90aa;--well:#0f1622;--blue:#548eff;--good:#72ddb4;--bad:#ff9595;--warn:#ffd27a}
+    *{box-sizing:border-box}
+    body{margin:0;padding:26px 16px;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+    main{max-width:1180px;margin:auto}
+    h1{margin:4px 0 0;font-size:27px}h2{font-size:16px;margin:0 0 12px}
+    p{color:var(--soft);margin:8px 0}
+    .pill{font-size:12px;letter-spacing:.06em;color:#b7ccef}
+    .card{padding:20px;margin-top:18px;border:1px solid var(--line);border-radius:14px;background:var(--card)}
+    .grid{display:grid;grid-template-columns:1.1fr 1fr;gap:18px}
+    textarea{width:100%;min-height:86px;padding:10px;color:var(--ink);background:var(--well);border:1px solid #40516c;border-radius:7px;font:12px/1.45 ui-monospace,monospace;resize:vertical}
+    .controls{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:12px}
+    .switch{display:flex;gap:8px;align-items:center;color:var(--ink);cursor:pointer;user-select:none}
+    .switch input{width:18px;height:18px;accent-color:var(--blue)}
+    .switch small{color:var(--dim)}
+    button{padding:11px 18px;border:0;border-radius:7px;background:var(--blue);color:#09182e;font:inherit;font-weight:700;cursor:pointer}
+    button.secondary{background:#30415c;color:var(--ink)}
+    button:disabled{opacity:.45;cursor:default}
+    .spacer{flex:1}
+    #refInfo{font-size:13px}
+    .camera{position:relative;background:#080d16;border-radius:10px;overflow:hidden;aspect-ratio:4/3}
+    video{width:100%;height:100%;object-fit:contain;transform:scaleX(-1)}
+    .overlay{position:absolute;inset:auto 0 0 0;padding:16px;background:linear-gradient(transparent,rgba(0,0,0,.9));pointer-events:none}
+    .overlay strong{display:block;font-size:22px}
+    .overlay small{display:block;color:#d0def4;margin-top:4px}
+    .badge{position:absolute;top:12px;left:12px;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;background:#24324a;color:var(--soft)}
+    .badge.eased{background:#173a30;color:var(--good)}.badge.strict{background:#3d2d14;color:var(--warn)}
+    .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:12px}
+    .stat{padding:10px;background:var(--well);border-radius:8px;min-width:0}
+    .stat small{display:block;color:var(--dim);font-size:12px}.stat b{font-size:17px;font-variant-numeric:tabular-nums}
+    .match{padding:16px;border-radius:10px;background:var(--well);margin-bottom:14px;border:1px solid var(--line)}
+    .match .verdict{font-size:20px;font-weight:800}
+    .match .nums{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}
+    .match .nums small{display:block;color:var(--dim);font-size:12px}.match .nums b{font-variant-numeric:tabular-nums}
+    .scale{position:relative;height:10px;border-radius:5px;margin:14px 0 4px;background:linear-gradient(90deg,#2b6b55 0%,#2b6b55 var(--cut,40%),#6b2b2b var(--cut,40%),#6b2b2b 100%)}
+    .scale i{position:absolute;top:-4px;width:3px;height:18px;background:#fff;border-radius:2px;transform:translateX(-1px);display:none}
+    .scale i.best{background:var(--good)}
+    .scale-labels{display:flex;justify-content:space-between;font-size:11px;color:var(--dim)}
+    .steps{display:grid;gap:9px;margin:0;padding:0;list-style:none}
+    .step{display:grid;grid-template-columns:28px 1fr;gap:10px;align-items:start;padding:11px;background:var(--well);border-radius:9px;border:1px solid transparent}
+    .step .dot{width:22px;height:22px;border-radius:50%;border:2px solid #40516c;margin-top:1px;display:grid;place-items:center;font-size:12px;font-weight:800;color:var(--bg)}
+    .step.active{border-color:#33507f}.step.active .dot{border-color:var(--blue);animation:pulse 1.2s ease-in-out infinite}
+    .step.done .dot{background:var(--good);border-color:var(--good)}.step.done .dot::after{content:"✓"}
+    .step.failed .dot{background:var(--bad);border-color:var(--bad)}.step.failed .dot::after{content:"✕"}
+    @keyframes pulse{50%{box-shadow:0 0 0 5px rgba(84,142,255,.25)}}
+    @media (prefers-reduced-motion:reduce){.step.active .dot{animation:none}}
+    .step b{display:block}.step small{display:block;color:var(--soft);margin-top:2px;overflow-wrap:anywhere}
+    .bar{height:6px;background:#26334a;border-radius:3px;margin-top:8px;overflow:hidden}
+    .bar i{display:block;height:100%;width:0;background:var(--blue);transition:width .2s}
+    .step.done .bar i{background:var(--good)}
+    .good{color:var(--good)}.bad{color:var(--bad)}.warn{color:var(--warn)}
+    #status{white-space:pre-wrap;min-height:1.5em}
+    .notice{padding:12px 14px;border-radius:8px;background:#392d18;color:#ffdc96;margin-top:12px}
+    pre{background:#0c1421;padding:12px;border-radius:8px;max-height:240px;overflow:auto;color:#cce0ff;font:12px/1.55 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
+    .note{font-size:12px;color:var(--dim)}
+    [hidden]{display:none!important}
+    @media(max-width:860px){.grid{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,1fr)}}
+  </style>
+</head>
+<body>
+<main>
+  <span class="pill">LOCAL TEST · YOUR SPOOF SERVER</span>
+  <h1>Does my face encoding work?</h1>
+  <p>Paste a 512-value buffalo_l encoding (yours is pre-filled when <code>local_test/reference.json</code> exists), then look at the camera. The server checks anti-spoofing and compares every live frame against the encoding.</p>
+
+  <section class="card">
+    <label for="encoding" class="note">Face encoding: a JSON array of 512 numbers, or {"embedding": [...]}</label>
+    <textarea id="encoding" spellcheck="false" placeholder="[-0.0496, -0.0326, ...]"></textarea>
+    <div class="controls">
+      <span id="refInfo" class="note">—</span>
+      <span class="spacer"></span>
+      <label class="switch"><input id="skip" type="checkbox" checked> Skip challenge <small>(anti-spoof + recognition only)</small></label>
+      <button id="start" type="button">Start</button>
+      <button id="stop" class="secondary" type="button" disabled>Stop</button>
+    </div>
+    <p id="status" role="status" aria-live="polite">Loading…</p>
+    <p id="warning" class="notice" hidden></p>
+  </section>
+
+  <div class="grid">
+    <section class="card">
+      <div class="camera">
+        <video id="video" autoplay playsinline muted></video>
+        <span id="mode" class="badge">mode: —</span>
+        <div class="overlay"><strong id="prompt">Ready</strong><small id="instruction">The camera opens when you click Start.</small></div>
+      </div>
+      <div class="stats">
+        <div class="stat"><small>Frames sent</small><b id="sent">0</b></div>
+        <div class="stat"><small>Round trip, last</small><b id="rtt">—</b></div>
+        <div class="stat"><small>Round trip, avg</small><b id="rttAvg">—</b></div>
+        <div class="stat"><small>Elapsed</small><b id="elapsed">—</b></div>
+      </div>
+      <p class="note">Preview is mirrored; frames sent to the server are not.</p>
+    </section>
+
+    <section class="card">
+      <div class="match">
+        <div class="note">Encoding vs. your face (cosine distance, lower is closer)</div>
+        <div id="verdict" class="verdict">No comparison yet</div>
+        <div class="scale" id="scale"><i id="markLast"></i><i id="markBest" class="best"></i></div>
+        <div class="scale-labels"><span>0 · identical</span><span id="cutLabel">threshold</span><span>1 · unrelated</span></div>
+        <div class="nums">
+          <div><small>Last distance</small><b id="dLast">—</b></div>
+          <div><small>Best distance</small><b id="dBest">—</b></div>
+          <div><small>Threshold</small><b id="dCut">—</b></div>
+        </div>
+      </div>
+      <ol class="steps">
+        <li class="step" id="s-ref"><span class="dot"></span><div><b>Encoding accepted</b><small id="d-ref">—</small></div></li>
+        <li class="step" id="s-face"><span class="dot"></span><div><b>Face in view</b><small id="d-face">—</small></div></li>
+        <li class="step" id="s-live"><span class="dot"></span><div><b>Anti-spoof window</b><small id="d-live">—</small><div class="bar"><i id="b-live"></i></div></div></li>
+        <li class="step" id="s-id"><span class="dot"></span><div><b>Face recognition</b><small id="d-id">—</small></div></li>
+        <li class="step" id="s-act" hidden><span class="dot"></span><div><b>Challenge</b><small id="d-act">—</small></div></li>
+        <li class="step" id="s-final"><span class="dot"></span><div><b>Result</b><small id="d-final">—</small></div></li>
+      </ol>
+      <p id="explain" class="notice" hidden></p>
+    </section>
+  </div>
+
+  <section class="card">
+    <div class="grid">
+      <div><h2>Events</h2><pre id="events">No events yet.</pre></div>
+      <div><h2>Latest server message</h2><pre id="raw">{}</pre></div>
+    </div>
+  </section>
+</main>
+<canvas id="canvas" hidden></canvas>
+<script>
+"use strict";
+const SEND_FPS = 8;
+const SESSION_LIMIT_MS = 75000;
+const DIMENSIONS = 512;
+const PROMPTS = {turn_left: "Turn your head LEFT", turn_right: "Turn your head RIGHT",
+                 close_left_eye: "Close your LEFT eye only", close_right_eye: "Close your RIGHT eye only", smile: "SMILE"};
+
+const $ = id => document.getElementById(id);
+let socket = null, camera = null, timer = null, clock = null, deadline = null;
+let active = false, ready = false, inFlight = false, encodingBusy = false;
+let generation = 0, sendAfter = 0, sentAt = 0, startedAt = 0, finalResult = null;
+let sent = 0, rtts = [], logLines = [], bestDistance = null;
+
+// ---------------------------------------------------------------- helpers
+function status(text, tone="") { $("status").textContent = text; $("status").className = tone; }
+function warn(text) { $("warning").hidden = !text; $("warning").textContent = text || ""; }
+function log(text) {
+  logLines.push(new Date().toLocaleTimeString() + "  " + text);
+  if (logLines.length > 200) logLines.shift();
+  $("events").textContent = logLines.join("\n");
+  $("events").scrollTop = $("events").scrollHeight;
+}
+function step(id, state, detail) {
+  const el = $("s-" + id);
+  el.classList.remove("active", "done", "failed");
+  if (state) el.classList.add(state);
+  if (detail !== undefined) $("d-" + id).textContent = detail;
+}
+function num(v, digits=3) { return Number.isFinite(v) ? v.toFixed(digits) : "—"; }
+
+function parseEncoding(text) {
+  let value;
+  try { value = JSON.parse(text.trim()); } catch { throw new Error("The encoding is not valid JSON."); }
+  if (value && !Array.isArray(value) && typeof value === "object") value = value.embedding;
+  if (!Array.isArray(value)) throw new Error("Expected a JSON array of numbers.");
+  if (value.length !== DIMENSIONS) throw new Error(`Expected ${DIMENSIONS} values, got ${value.length}.`);
+  if (!value.every(x => typeof x === "number" && Number.isFinite(x))) throw new Error("Every value must be a finite number.");
+  if (!value.some(x => x !== 0)) throw new Error("The encoding is all zeros.");
+  return value;
+}
+function describeEncoding() {
+  try {
+    const v = parseEncoding($("encoding").value);
+    const norm = Math.sqrt(v.reduce((a, x) => a + x * x, 0));
+    $("refInfo").textContent = `✓ ${v.length} values · norm ${norm.toFixed(3)}`;
+    $("refInfo").className = "note good";
+  } catch (error) {
+    $("refInfo").textContent = $("encoding").value.trim() ? "✕ " + error.message : "Paste an encoding";
+    $("refInfo").className = "note " + ($("encoding").value.trim() ? "bad" : "");
+  }
+}
+$("encoding").addEventListener("input", describeEncoding);
+
+function resetUi() {
+  step("ref", "", "—");
+  for (const id of ["face", "live", "id", "act", "final"]) step(id, "", "—");
+  $("s-act").hidden = $("skip").checked;
+  $("b-live").style.width = "0";
+  $("explain").hidden = true; warn("");
+  $("mode").textContent = "mode: —"; $("mode").className = "badge";
+  for (const id of ["rtt", "rttAvg", "elapsed", "dLast", "dBest", "dCut"]) $(id).textContent = "—";
+  $("sent").textContent = "0";
+  $("verdict").textContent = "No comparison yet"; $("verdict").className = "verdict";
+  $("markLast").style.display = $("markBest").style.display = "none";
+  bestDistance = null;
+}
+
+// ---------------------------------------------------------------- match panel
+function showMatch(info, verified) {
+  if (!info) return;
+  const cut = info.threshold;
+  if (Number.isFinite(cut)) {
+    $("dCut").textContent = num(cut);
+    $("scale").style.setProperty("--cut", (cut * 100) + "%");
+    $("cutLabel").textContent = "threshold " + num(cut, 2);
+  }
+  if (Number.isFinite(info.best_distance)) bestDistance = info.best_distance;
+  if (Number.isFinite(info.distance)) {
+    $("dLast").textContent = num(info.distance);
+    $("markLast").style.display = "block";
+    $("markLast").style.left = Math.min(100, Math.max(0, info.distance * 100)) + "%";
+  }
+  if (Number.isFinite(bestDistance)) {
+    $("dBest").textContent = num(bestDistance);
+    $("markBest").style.display = "block";
+    $("markBest").style.left = Math.min(100, Math.max(0, bestDistance * 100)) + "%";
+  }
+  let text = "Comparing…", tone = "";
+  if (verified) { text = "✓ Your encoding matches"; tone = "good"; }
+  else if (Number.isFinite(bestDistance) && Number.isFinite(cut)) {
+    if (bestDistance <= cut) { text = "Matching frames seen, building consecutive matches…"; tone = "good"; }
+    else if (bestDistance <= cut + 0.1) { text = "Close, but above the threshold so far"; tone = "warn"; }
+    else { text = "✕ Not matching this encoding so far"; tone = "bad"; }
+  } else if (info.face_found === false) { text = "Recogniser did not find a single face"; tone = "warn"; }
+  $("verdict").textContent = text; $("verdict").className = "verdict " + tone;
+}
+
+function showMode(message) {
+  if (message.challenge === undefined) {
+    $("mode").textContent = "mode: unknown";
+    warn("The server did not report a mode; it is probably running code from before the challenge option.");
+    return;
+  }
+  const off = message.challenge === false;
+  $("mode").textContent = `challenge ${off ? "off" : "on"} · ${message.policy} policy`;
+  $("mode").className = "badge " + (off ? "eased" : "strict");
+  if (off !== $("skip").checked)
+    warn(`You asked for challenge ${$("skip").checked ? "off" : "on"} but the server uses challenge ${off ? "off" : "on"}. ` +
+         "Check CHALLENGE_CLIENT_CHOICE / CHALLENGE_DEFAULT in .env.");
+}
+
+function showLiveness(decision) {
+  if (!decision) return;
+  const n = decision.total_frames ?? 0, size = decision.window_size || n || 1;
+  const ok = decision.ready && decision.ok;
+  $("b-live").style.width = Math.min(100, 100 * n / size) + "%";
+  const reason = String(decision.reason || "");
+  const label = reason.startsWith("collecting") ? `Collecting ${n}/${size} frames` : ok ? "Passed" : reason.replaceAll("_", " ");
+  step("live", ok ? "done" : "active",
+       `${label} · real ${decision.real_count ?? 0}/${n} · avg score ${num(decision.avg_score)}`);
+}
+
+function showIdentity(message) {
+  const info = message.identity || {};
+  showMatch(info, message.face_verified);
+  if (message.face_verified) { step("id", "done", `Matched after ${info.checks ?? "?"} checks`); return; }
+  const pending = message.identity_pending ? " · check running" : "";
+  step("id", "active", `${message.face_matches ?? 0} consecutive matches · ${info.checks ?? 0} checks${pending}`);
+}
+
+function explain(reason) {
+  const text = {
+    face_not_matched: "Anti-spoof passed, but your face did not match the encoding. Look at the best distance: well above the threshold means the encoding is from a different person or a different model/alignment than this server's buffalo_l.",
+    identity_mismatch: "Identity matched earlier and then stopped matching during the challenge.",
+    identity_error: "The recogniser failed. Check the spoof server terminal; InsightFace and onnxruntime must be installed.",
+    no_face_timeout: "No usable face for 5 seconds. Exactly one face must be in view.",
+    screen_replay_detected: "The screen heuristic flagged a replay from a display.",
+    spoof_detected: "Several consecutive frames were classified as fake.",
+    repeated_frames_detected: "Identical frames arrived repeatedly, as from a frozen feed.",
+    reference_model_mismatch: "The encoding's model name differs from the server's recogniser.",
+    challenge_option_locked: "The server does not let clients skip the challenge (CHALLENGE_CLIENT_CHOICE=0).",
+  }[reason];
+  $("explain").hidden = !text; $("explain").textContent = text || "";
+}
+
+// ---------------------------------------------------------------- messages
+function handleMessage(message) {
+  const kind = message.type;
+  $("raw").textContent = JSON.stringify(message, null, 2);
+  if (["ack", "action_result", "throttled", "frame_rejected"].includes(kind)) {
+    inFlight = false;
+    if (sentAt) {
+      const rtt = performance.now() - sentAt; sentAt = 0;
+      rtts.push(rtt); if (rtts.length > 50) rtts.shift();
+      $("rtt").textContent = Math.round(rtt) + " ms";
+      $("rttAvg").textContent = Math.round(rtts.reduce((a, b) => a + b, 0) / rtts.length) + " ms";
+    }
+  }
+  if (kind === "reference_ok") log(`reference_ok: challenge ${message.challenge}, ${message.policy} policy`);
+  else if (kind !== "ack" && kind !== "action_result") log(`${kind}: ${message.reason || message.message || message.action || ""}`);
+
+  if (kind === "reference_ok") {
+    ready = true;
+    showMode(message);
+    step("ref", "done", `Server accepted ${message.count} vector`);
+    step("face", "active", "Looking for a face…");
+    status("Look straight at the camera, eyes open, even lighting.");
+    $("prompt").textContent = "Look at the camera";
+    $("instruction").textContent = $("skip").checked ? "No actions needed." : "Hold a neutral face; an action prompt follows.";
+  } else if (kind === "ack") {
+    if (message.challenge !== undefined) showMode(message);
+    if (message.face_found === false) {
+      step("face", "failed", `No face · session ends in ${num(message.no_face_remaining_seconds, 1)} s`);
+      $("prompt").textContent = "No face detected";
+      $("instruction").textContent = "Move into the frame; exactly one face.";
+      return;
+    }
+    step("face", "done", `Frame ${message.frame_index} · ${message.is_real ? "live" : "not live"} · score ${num(message.score)}`);
+    showLiveness(message.decision);
+    showIdentity(message);
+    if ($("skip").checked) {
+      $("prompt").textContent = message.is_real ? "Hold still…" : "Not live: check lighting, avoid screens";
+      $("instruction").textContent = "Checking anti-spoof and identity on the same frames.";
+    } else {
+      const left = message.preparation_remaining_seconds;
+      $("prompt").textContent = "Neutral face: look straight, no smile";
+      $("instruction").textContent = `Challenge starts after holding neutral: ${num(left, 1)} s`;
+      step("act", "active", "Preparing: hold a neutral face");
+    }
+  } else if (kind === "liveness_passed" || kind === "challenge_next") {
+    $("s-act").hidden = false;
+    step("act", "active", "Do: " + (PROMPTS[message.action] || message.action));
+    $("prompt").textContent = PROMPTS[message.action] || message.action;
+    $("instruction").textContent = "Do the action and hold it until it is confirmed.";
+  } else if (kind === "action_result") {
+    showLiveness(message.decision);
+    showIdentity(message);
+    step("act", message.action_completed ? "done" : "active",
+         `${PROMPTS[message.action] || message.action} · detected ${message.detected ? "yes" : "no"} · ${message.match_count}/${message.required_matches}`);
+    $("prompt").textContent = message.reason === "liveness_pending" ? "Hold it, finishing checks…" :
+                              message.neutral_ready ? (PROMPTS[message.action] || message.action) : "Return to neutral first";
+  } else if (kind === "throttled") {
+    sendAfter = performance.now() + Math.max(0, message.retry_after_ms || 100);
+  } else if (kind === "frame_rejected") {
+    status("Frame rejected: " + message.reason, "warn");
+  } else if (kind === "final") {
+    finalResult = message;
+    const d = message.decision || {};
+    const passed = message.ok === true;
+    if (d.challenge !== undefined) showMode(d);
+    if (d.identity) showMatch(d.identity, d.face_verified);
+    step("live", d.liveness ? "done" : "failed");
+    step("id", d.face_verified ? "done" : "failed");
+    if (!$("s-act").hidden && !passed) step("act", "failed");
+    step("final", passed ? "done" : "failed", `${passed ? "VERIFIED" : "FAILED"} · ${message.reason} · ${message.elapsed_seconds} s`);
+    $("prompt").textContent = passed ? "VERIFIED" : "VERIFICATION FAILED";
+    $("instruction").textContent = message.reason;
+    status((passed ? "PASSED: " : "FAILED: ") + message.reason, passed ? "good" : "bad");
+    explain(message.reason);
+    cleanup();
+  } else if (kind === "error" || kind === "proxy_error") {
+    explain(message.message);
+    fail(message.message || "Server error");
+  }
+}
+
+// ---------------------------------------------------------------- capture loop
+function captureFrame(run) {
+  if (run !== generation || !active || !ready || inFlight || encodingBusy || !socket ||
+      socket.readyState !== WebSocket.OPEN || socket.bufferedAmount > 0 || performance.now() < sendAfter) return;
+  const video = $("video"), canvas = $("canvas");
+  if (video.readyState < 2 || !video.videoWidth) return;
+  const scale = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight));
+  canvas.width = Math.round(video.videoWidth * scale); canvas.height = Math.round(video.videoHeight * scale);
+  canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+  encodingBusy = true;
+  canvas.toBlob(blob => {
+    encodingBusy = false;
+    if (run !== generation || !active || !socket || socket.readyState !== WebSocket.OPEN) return;
+    if (!blob) { fail("Camera frame encoding failed"); return; }
+    try { inFlight = true; sentAt = performance.now(); socket.send(blob); $("sent").textContent = String(++sent); }
+    catch { fail("Could not send camera frame"); }
+  }, "image/jpeg", 0.8);
+}
+
+function cleanup() {
+  active = false; ready = false; inFlight = false;
+  clearInterval(timer); clearInterval(clock); clearTimeout(deadline);
+  timer = clock = deadline = null;
+  if (socket) { socket.onclose = null; socket.close(); socket = null; }
+  if (camera) { camera.getTracks().forEach(t => t.stop()); camera = null; }
+  $("video").srcObject = null;
+  $("start").disabled = false; $("stop").disabled = true;
+  $("encoding").disabled = false; $("skip").disabled = false;
+}
+function fail(message) {
+  generation++;
+  cleanup();
+  status(message, "bad"); log(message);
+  $("prompt").textContent = "Stopped"; $("instruction").textContent = message;
+}
+
+async function start() {
+  if (active) return;
+  let embedding;
+  try { embedding = parseEncoding($("encoding").value); }
+  catch (error) { status(error.message, "bad"); return; }
+  const run = ++generation;
+  active = true; ready = false; inFlight = false; finalResult = null; sent = 0; rtts = []; sentAt = 0; sendAfter = 0;
+  $("start").disabled = true; $("stop").disabled = false; $("encoding").disabled = true; $("skip").disabled = true;
+  logLines = []; $("events").textContent = ""; $("raw").textContent = "{}";
+  resetUi();
+  try {
+    status("Allow camera access…");
+    const stream = await navigator.mediaDevices.getUserMedia({audio: false, video: {width: {ideal: 640}, height: {ideal: 480}, facingMode: "user"}});
+    if (run !== generation) { stream.getTracks().forEach(t => t.stop()); return; }
+    camera = stream; $("video").srcObject = stream; await $("video").play();
+    if (run !== generation) return;
+    status("Connecting to the spoof server…");
+    step("ref", "active", "Sending encoding…");
+    socket = new WebSocket(`ws://${location.host}/ws`);
+    socket.onopen = () => {
+      if (run !== generation) return;
+      socket.send(JSON.stringify({type: "reference", model_name: "buffalo_l", embedding,
+                                  challenge: !$("skip").checked}));
+      startedAt = performance.now();
+      clock = setInterval(() => $("elapsed").textContent = ((performance.now() - startedAt) / 1000).toFixed(1) + " s", 200);
+      timer = setInterval(() => captureFrame(run), 1000 / SEND_FPS);
+    };
+    socket.onmessage = event => {
+      if (run !== generation) return;
+      try { handleMessage(JSON.parse(event.data)); }
+      catch (error) { fail("Invalid server message: " + error.message); }
+    };
+    socket.onerror = () => { if (run === generation) fail("WebSocket error. Is local_test/serve.py running?"); };
+    socket.onclose = () => { if (run === generation && active && !finalResult) fail("Connection closed before a result. Check the spoof server terminal."); };
+    deadline = setTimeout(() => { if (run === generation && active) fail("No result within 75 seconds."); }, SESSION_LIMIT_MS);
+  } catch (error) {
+    if (run === generation) fail(error.name === "NotAllowedError" ? "Camera access denied. Allow it in the browser settings." : error.message);
+  }
+}
+
+$("start").addEventListener("click", start);
+$("stop").addEventListener("click", () => { generation++; cleanup(); status("Stopped."); $("prompt").textContent = "Stopped"; });
+$("skip").addEventListener("change", () => { $("s-act").hidden = $("skip").checked; });
+window.addEventListener("beforeunload", cleanup);
+
+Promise.all([fetch("/config").then(r => r.json()),
+             fetch("/reference").then(r => r.ok ? r.json() : null).catch(() => null)])
+  .then(([config, reference]) => {
+    if (reference) $("encoding").value = JSON.stringify(reference.embedding ?? reference);
+    describeEncoding();
+    status(config.key_configured ? `Ready. Spoof server: ${config.spoof_ws_url}` : "API_KEY is missing from .env", config.key_configured ? "" : "bad");
+  })
+  .catch(() => status("Run `python local_test/serve.py` and open http://127.0.0.1:8090. Opening this file directly will not work.", "bad"));
+</script>
+</body>
+</html>

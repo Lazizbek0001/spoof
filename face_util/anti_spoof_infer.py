@@ -371,7 +371,7 @@ def predict_antispoof_score(
     image_bgr: np.ndarray,
 ) -> Result:
     """
-    Single-image convenience API (kept for liveness_service.py and scripts).
+    Single-image convenience API.
     Returns (is_real, real_score, reason).
     """
     try:

@@ -77,13 +77,26 @@ class FaceRecognizer:
         return values / norm
 
     def embed(self, image_bgr: np.ndarray) -> np.ndarray:
+        return self.describe(image_bgr)["embedding"]
+
+    def describe(self, image_bgr: np.ndarray) -> dict[str, Any]:
+        """Embedding plus detection details of the single face in the image.
+        ValueError if the image is empty or has zero or several faces."""
         if image_bgr is None or image_bgr.size == 0:
             raise ValueError("empty_image")
         with self._lock:
             faces = self._get_app().get(image_bgr)
             if len(faces) != 1:
                 raise ValueError("exactly_one_face_required")
-            return self.normalize(faces[0].embedding)
+            face = faces[0]
+            embedding = self.normalize(face.embedding)
+        bbox = getattr(face, "bbox", None)
+        det_score = getattr(face, "det_score", None)
+        return {
+            "embedding": embedding,
+            "det_score": None if det_score is None else round(float(det_score), 4),
+            "bbox": None if bbox is None else [round(float(v), 1) for v in np.ravel(bbox)[:4]],
+        }
 
     def verify(
         self, references: np.ndarray, frame_bgr: np.ndarray, threshold: float | None = None,

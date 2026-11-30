@@ -5,10 +5,8 @@ FROM python:3.11-slim
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     DEBIAN_FRONTEND=noninteractive \
-    DEEPFACE_HOME=/opt/deepface \
-    OMP_NUM_THREADS=1 \
-    TF_CPP_MIN_LOG_LEVEL=2 \
-    TF_FORCE_GPU_ALLOW_GROWTH=true
+    INSIGHTFACE_ROOT=/opt/insightface \
+    OMP_NUM_THREADS=1
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
@@ -31,7 +29,8 @@ RUN --mount=type=bind,from=wheels,target=/wheels,readonly \
 
 COPY . .
 
-RUN python -c "from deepface import DeepFace; DeepFace.build_model('Facenet512'); from retinaface import RetinaFace; RetinaFace.build_model()"
+# Download buffalo_l at build time so startup does not need network access.
+RUN FACE_ONNX_PROVIDER=CPUExecutionProvider python -c "from src.recognition import FaceRecognizer; FaceRecognizer().warmup()"
 
 EXPOSE 8000
 

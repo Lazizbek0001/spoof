@@ -2,3 +2,5 @@ __pycache__/
 venv/
 .env
 sample/
+# Local test: personal face encoding, never commit
+local_test/reference.json
