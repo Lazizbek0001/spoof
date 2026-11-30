@@ -12,7 +12,7 @@ python-dotenv==1.2.3
 python-multipart==0.0.32  # POST /vectors file uploads
 
 # ---- Vision (mediapipe pulls opencv-contrib-python; do not also install opencv-python)
-numpy==1.26.4
+numpy==2.5.5  # insightface pulls scipy/tifffile, which need numpy>=2.1
 pillow==10.4.0
 opencv-contrib-python==4.10.0.84
 mediapipe==1.0.1
